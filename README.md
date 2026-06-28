@@ -1,4 +1,4 @@
-# zenanalyze [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenanalyze/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/zenanalyze/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenanalyze?style=flat-square)](https://crates.io/crates/zenanalyze) [![lib.rs](https://img.shields.io/crates/v/zenanalyze?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenanalyze) [![docs.rs](https://img.shields.io/docsrs/zenanalyze?style=flat-square)](https://docs.rs/zenanalyze) [![license](https://img.shields.io/crates/l/zenanalyze?style=flat-square)](https://github.com/imazen/zenanalyze#license)
+# zenanalyze [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenanalyze/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/zenanalyze/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenanalyze?style=flat-square)](https://crates.io/crates/zenanalyze) [![lib.rs](https://img.shields.io/crates/v/zenanalyze?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenanalyze) [![docs.rs](https://img.shields.io/docsrs/zenanalyze?style=flat-square)](https://docs.rs/zenanalyze) [![MSRV](https://img.shields.io/badge/MSRV-1.93-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field) [![license](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue?style=flat-square)](#license)
 
 Streaming image content analyzer for adaptive codec pipelines. One pass over a
 `zenpixels::PixelSlice` extracts the numeric features that decision trees,
@@ -145,7 +145,7 @@ use zenanalyze::{analyze_features, feature::{AnalysisFeature, AnalysisQuery, Fea
 
 // SUPPORTED is the full set THIS BUILD can compute. Always public — it just
 // shrinks if you disable a cargo feature. On the default build it has 97
-// features; with `experimental` 100; with `experimental + hdr` 110.
+// features; with `experimental` 100; with `experimental + hdr` 116.
 let q = AnalysisQuery::new(FeatureSet::SUPPORTED);
 let results = analyze_features(slice, &q)?;
 
@@ -220,7 +220,7 @@ when you compile-in a fitted model** — feature *values* drift within a minor
 per the threshold contract, even though the id order doesn't.
 
 Because `SUPPORTED` membership depends on enabled cargo features, a model
-trained against the `experimental + hdr` 110-feature surface must be consumed by
+trained against the `experimental + hdr` 116-feature surface must be consumed by
 a build with the same features on. If you want a feature-flag-independent vector,
 request an explicit named set instead of `SUPPORTED`.
 
@@ -542,7 +542,7 @@ points are in the 0.3–0.6 band. The exact corpus maxes are:
 The full per-class distributions, ROC-AUC ranking for every feature,
 Spearman redundancy matrix, and the recalibration findings that were
 considered and rejected are recorded in
-[`docs/calibration-corpus-2026-04-27.md`](docs/calibration-corpus-2026-04-27.md).
+[`docs/calibration-corpus-2026-04-27.md`](https://github.com/imazen/zenanalyze/blob/main/docs/calibration-corpus-2026-04-27.md).
 That file is the original pre-ship empirical baseline (it predates several
 features now on the default surface, and the four composite `*_likelihood`
 signals referenced in the table above were since retired); patches that drift
@@ -598,17 +598,17 @@ zenanalyze:
 
 | Path | Identity | Status |
 |---|---|---|
-| [`zenpredict/`](zenpredict/) | **Rust runtime** — zero-copy MLP loader (ZNPR v2 binary format), forward pass, masked argmin, typed metadata, OOD bounds, two-shot rescue policy. Used by codec pickers (`zenjpeg`/`zenwebp`/`zenavif`/`zenjxl`) and by `zensim` V0.4 perceptual scoring | Crate, `0.1.x` |
-| [`zenpicker/`](zenpicker/) | **Codec-family meta-picker** — given features + target quality + an allowed-family mask, picks `{jpeg, webp, jxl, avif, png, gif}`; per-codec pickers then resolve the family into a concrete encoder config. Wraps `zenpredict::Predictor` | Crate, `0.1.x` |
-| [`zentrain/`](zentrain/) | **Python training pipeline** — pareto sweep harness, teacher fit, distill, ablation, holdout probes, safety reports, bake to ZNPR v2 (via `tools/bake_picker.py` → `zenpredict-bake`). Produces both meta-picker and per-codec bakes | Tooling, in-repo |
+| [`zenpredict/`](https://github.com/imazen/zenanalyze/tree/main/zenpredict) | **Rust runtime** — zero-copy MLP loader (ZNPR v3 binary format), forward pass, masked argmin, typed metadata, feature-space OOD bounds (output-space OOD + two-shot rescue behind the `advanced` feature). Used by codec pickers (`zenjpeg`/`zenwebp`/`zenavif`/`zenjxl`) and by `zensim` V0.4 perceptual scoring | Crate, `0.2.x` |
+| [`zenpicker/`](https://github.com/imazen/zenanalyze/tree/main/zenpicker) | **Codec-family meta-picker** — given features + target quality + an allowed-family mask, picks `{jpeg, webp, jxl, avif, png, gif}`; per-codec pickers then resolve the family into a concrete encoder config. Wraps `zenpredict::Predictor` | Crate, `0.1.x` |
+| [`zentrain/`](https://github.com/imazen/zenanalyze/tree/main/zentrain) | **Python training pipeline** — pareto sweep harness, teacher fit, distill, ablation, holdout probes, safety reports, bake to ZNPR v3 (via `tools/bake_picker.py` → `zenpredict-bake`). Produces both meta-picker and per-codec bakes | Tooling, in-repo |
 
 The runtime crates (`zenpredict`, `zenpicker`) and the trainer (`zentrain`) version
-independently; the binary format (`ZNPR v2`) is the contract between them.
-See [`MIGRATION.md`](MIGRATION.md) for the path from the previous
+independently; the binary format (`ZNPR v3`) is the contract between them.
+See [`MIGRATION.md`](https://github.com/imazen/zenanalyze/blob/main/MIGRATION.md) for the path from the previous
 (unpublished) `zenpicker` Rust shell to the current layout.
 
 **Cross-codec defaults + data discipline**: read
-[`zentrain/PRINCIPLES.md`](zentrain/PRINCIPLES.md) before adopting or
+[`zentrain/PRINCIPLES.md`](https://github.com/imazen/zenanalyze/blob/main/zentrain/PRINCIPLES.md) before adopting or
 re-baking a picker for any codec (zenjpeg / zenwebp / zenavif /
 zenjxl / zenpng / zengif / zenpicker / zensim). It's the source of
 truth for what's invariant — corpus shape, argmin objectives, time-
@@ -619,3 +619,85 @@ gates that block release.
 
 AGPL-3.0-only OR LicenseRef-Imazen-Commercial. Commercial licensing available
 from imazen — contact `lilith@imazen.io`.
+
+## Image tech I maintain
+
+| | |
+|:--|:--|
+| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · [zenjxl] · [zenbitmaps] · [heic] · [zentiff] · [zenpdf] · [zensvg] · [zenjp2] · [zenraw] · [ultrahdr] |
+| Codec internals | [zenjxl-decoder] · [jxl-encoder] · [zenrav1e] · [rav1d-safe] · [zenavif-parse] · [zenavif-serialize] |
+| Compression | [zenflate] · [zenzop] · [zenzstd] |
+| Processing | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] |
+| Pixels & color | [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] |
+| Pipeline & framework | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zentract] |
+| Metrics | [zensim] · [fast-ssim2] · [butteraugli] · [zenmetrics] · [resamplescope-rs] |
+| Pickers & ML | **zenanalyze** · [zenpredict] · [zenpicker] |
+| Products | [Imageflow] image engine ([.NET][imageflow-dotnet] · [Node][imageflow-node] · [Go][imageflow-go]) · [Imageflow Server] · [ImageResizer] (C#) |
+
+<sub>¹ pure-Rust, `#![forbid(unsafe_code)]` codecs, as of 2026</sub>
+
+### General Rust awesomeness
+
+[zenbench] · [archmage] · [magetypes] · [enough] · [whereat] · [cargo-copter]
+
+[Open source](https://www.imazen.io/open-source) · [@imazen](https://github.com/imazen) · [@lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith)
+
+[zenjpeg]: https://github.com/imazen/zenjpeg
+[zenpng]: https://github.com/imazen/zenpng
+[zenwebp]: https://github.com/imazen/zenwebp
+[zengif]: https://github.com/imazen/zengif
+[zenavif]: https://github.com/imazen/zenavif
+[zenjxl]: https://github.com/imazen/zenjxl
+[zenbitmaps]: https://github.com/imazen/zenbitmaps
+[heic]: https://github.com/imazen/heic
+[zentiff]: https://github.com/imazen/zentiff
+[zenpdf]: https://github.com/imazen/zenpdf
+[zensvg]: https://github.com/imazen/zenextras
+[zenjp2]: https://github.com/imazen/zenextras
+[zenraw]: https://github.com/imazen/zenraw
+[ultrahdr]: https://github.com/imazen/ultrahdr
+[zenjxl-decoder]: https://github.com/imazen/zenjxl-decoder
+[jxl-encoder]: https://github.com/imazen/jxl-encoder
+[zenrav1e]: https://github.com/imazen/zenrav1e
+[rav1d-safe]: https://github.com/imazen/rav1d-safe
+[zenavif-parse]: https://github.com/imazen/zenavif-parse
+[zenavif-serialize]: https://github.com/imazen/zenavif-serialize
+[zenflate]: https://github.com/imazen/zenflate
+[zenzop]: https://github.com/imazen/zenzop
+[zenzstd]: https://github.com/imazen/zenzstd
+[zenresize]: https://github.com/imazen/zenresize
+[zenquant]: https://github.com/imazen/zenquant
+[zenblend]: https://github.com/imazen/zenblend
+[zenfilters]: https://github.com/imazen/zenfilters
+[zensally]: https://github.com/imazen/zensally
+[zentone]: https://github.com/imazen/zentone
+[zenpixels]: https://github.com/imazen/zenpixels
+[zenpixels-convert]: https://github.com/imazen/zenpixels
+[linear-srgb]: https://github.com/imazen/linear-srgb
+[garb]: https://github.com/imazen/garb
+[zenpipe]: https://github.com/imazen/zenpipe
+[zencodec]: https://github.com/imazen/zencodec
+[zencodecs]: https://github.com/imazen/zencodecs
+[zenlayout]: https://github.com/imazen/zenlayout
+[zennode]: https://github.com/imazen/zennode
+[zenwasm]: https://github.com/imazen/zenwasm
+[zentract]: https://github.com/imazen/zentract
+[zensim]: https://github.com/imazen/zensim
+[fast-ssim2]: https://github.com/imazen/fast-ssim2
+[butteraugli]: https://github.com/imazen/butteraugli
+[zenmetrics]: https://github.com/imazen/zenmetrics
+[resamplescope-rs]: https://github.com/imazen/resamplescope-rs
+[zenpredict]: https://github.com/imazen/zenanalyze
+[zenpicker]: https://github.com/imazen/zenanalyze
+[zenbench]: https://github.com/imazen/zenbench
+[archmage]: https://github.com/imazen/archmage
+[magetypes]: https://github.com/imazen/archmage
+[enough]: https://github.com/imazen/enough
+[whereat]: https://github.com/lilith/whereat
+[cargo-copter]: https://github.com/imazen/cargo-copter
+[Imageflow]: https://github.com/imazen/imageflow
+[Imageflow Server]: https://github.com/imazen/imageflow-dotnet-server
+[ImageResizer]: https://github.com/imazen/resizer
+[imageflow-dotnet]: https://github.com/imazen/imageflow-dotnet
+[imageflow-node]: https://github.com/imazen/imageflow-node
+[imageflow-go]: https://github.com/imazen/imageflow-go
