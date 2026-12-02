@@ -65,9 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serialization, fitting (Arrow/Parquet 60.1.0) and test dependencies; correct
   obsolete per-layer compression documentation.
 
-- Analyzer: converge on zenpixels/convert 0.3.1 while preserving descriptor hashes and the historical HDR content-feature representation, with independent old-runtime byte parity (`90f12497`).
+- Analyzer: converge on zenpixels/convert 0.3.1 while preserving descriptor hashes and the historical HDR content-feature representation, with independent old-runtime byte parity (`21a0a987`).
 
-- Admit archmage/magetypes 0.9.31-beta.1 alongside compatible stable versions; use explicit-token aliases where needed. Formatting, strict library lint and library tests pass (`8b4519e5`).
+- Admit archmage/magetypes 0.9.31-beta.1 alongside compatible stable versions; use explicit-token aliases where needed. Formatting, strict library lint and library tests pass (`9dfdcc1a`).
 
 > **Everything under `[Unreleased]` ships as part of `0.2.0`.** `Cargo.toml` is
 > already at `0.2.0` and **nothing after `0.1.0` has ever been published** —
@@ -86,7 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - zenpredict: gate controller policy behind `experimental` (also enabled by
   `advanced`), and add the hard constraint mask to `resolve_pre_argmin`. This
-  landed through PR 92 (`c3fb486`) and shipped in zenpredict 0.2.0.
+  landed through PR 92 (`a64f298`) and shipped in zenpredict 0.2.0.
 
 - Extending ActivationJson with SmoothHinge adds a variant to its exhaustive JSON-side enum; review match sites before release.
 
@@ -96,7 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Analyzer: retain historical stored-color alpha and matrix arithmetic for linear-light feature extraction; include both CI reference-golden modes in local cohort checks (`3240239e`).
+- Analyzer: retain historical stored-color alpha and matrix arithmetic for linear-light feature extraction; include both CI reference-golden modes in local cohort checks (`8046a052`).
 
 - **zenpicker: `default_route` no longer returns a silent `None` when a router cannot score
   the offer.** The three shipped routers pin `chroma_subsample_dct_loss@48f0f976` (drifted
@@ -156,7 +156,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `MetaPicker::route_or_heuristic`. The new enums, both struct-like variants and the struct
   are `#[non_exhaustive]`, so fields and variants can be added without a break.
 
-- Local `zenpicker-train`: opt-in measured encode-time budgets keep byte and scalar targets on the same eligible candidate and refuse unreachable image targets (`01088356`).
+- Local `zenpicker-train`: opt-in measured encode-time budgets keep byte and scalar targets on the same eligible candidate and refuse unreachable image targets (`545bea48`).
 
 - **Sampling-budget scaling study** — measures whether analysis thoroughness
   should scale with image size, and what it would cost.
@@ -207,7 +207,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Third-party dependency pass** (f9a62c7). `arrow` + `parquet` 58.3.0 → 59.2.0
+- **Third-party dependency pass** (809ac0d). `arrow` + `parquet` 58.3.0 → 59.2.0
   in `zenpredict-bake` (the `fit-yj` Yeo-Johnson MLE binary's training-parquet
   reader) and `zenpredict-viz` (`sample-pack`), no source change needed;
   `rand` 0.9.2 → 0.10.2 as a dev-dependency in `zenpredict` and
@@ -250,7 +250,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first layer cost about 40 µs more per call than a 410×128 one.
 
 - **`analyze_features(SUPPORTED)` is 1.04× faster at 1 MP, 1.11× at 4 MP and up
-  to 1.35× at 16 MP, with byte-identical output** (`103c5b1b`, `cca3c625`).
+  to 1.35× at 16 MP, with byte-identical output** (`c84ab5c6`, `da8ee2bd`).
   Two changes, each measured as an interleaved A/B of two prebuilt binaries over
   real codec-corpus content at 64²–4096² × four content classes:
   `tier3::luma_histogram_stats` now uses four interleaved bin arrays instead of
@@ -402,7 +402,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   surface this needs — see `zenanalyze-api/CHANGELOG.md`.
   - **Corrected 2026-09-04:** this entry used to list that surface as
     `FeatureProvider`, `ProviderError`, `OwnedCatalog` and `Select::Names`.
-    Three of those four were **cut before 0.1.1 shipped** (`62bfd43`), so only
+    Three of those four were **cut before 0.1.1 shipped** (`4f41907`), so only
     `Select::Names` actually landed; the api crate's own CHANGELOG has carried
     the accurate "Removed before publication" list since. The stale wording had
     propagated downstream — zenpipe's `[patch.crates-io]` comment justified its
@@ -711,7 +711,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **zenpicker lossy router is now 6 pairwise linear discriminants + round-robin** (`cef8b94c`),
+- **zenpicker lossy router is now 6 pairwise linear discriminants + round-robin** (`f08f2ca0`),
   replacing the MLP family-score router. Each of the 6 lossy pairs (jpeg/webp/jxl/avif) gets a
   linear discriminant of the 101 qualified zenanalyze features + target quality;
   `route::pairwise_round_robin` combines them (sigmoid → round-robin tally) into per-family scores
@@ -723,9 +723,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged. `family_rule` (the fixed codec-reality prior, now data-confirmed) remains the
   no-features fallback. Trained on corrected data (no re-sweep) — zenmetrics
   `scripts/picker/{corrected_ranking,pairwise_discriminants}.py`. **Superseded by the zensim-A
-  retrain below (`7f4d914`) — see that entry for the current numbers.**
+  retrain below (`f14031e`) — see that entry for the current numbers.**
 - **zenpicker's 3 cross-codec routers (lossy/lossless/gate) retrained on zensim-A scoring**
-  (`7f4d914`, replacing the V0_2-scored bakes; same paths/architectures/wiring, only weights +
+  (`f14031e`, replacing the V0_2-scored bakes; same paths/architectures/wiring, only weights +
   the lossy fixture margins change). Held-out on A labels: lossy (6 pairwise discriminants +
   round-robin, f32) RD overhead **7.16% mean / 22.05% p90** vs the perfect oracle (V0_2 measured
   3.55% / 12.41% — a real V0_2-vs-A metric shift, not a picker regression); lossless (i8 MLP)
@@ -755,12 +755,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   description corrected v2 → v3.
 - **Feature-count claims corrected again** (README.md / README.crates.md): the
   default build's `FeatureSet::SUPPORTED` count was documented as 97, which
-  became stale when `cc514652` (2026-06-29) made the `experimental` cargo
+  became stale when `f123e9ea` (2026-06-29) made the `experimental` cargo
   feature ON by default (that commit itself carried no CHANGELOG entry — added
   one here) — the actual default is now 101 (97 only with
   `--no-default-features`). Also corrected the downstream `experimental + hdr`
   count from a stale 116 to 117 (the `chroma_subsample_dct_loss` feature, id
-  140, landed in `6499cf2` after the 116 count was last measured). All four
+  140, landed in `038700e` after the 116 count was last measured). All four
   numbers (97 / 101 / 113 `hdr`-only / 117 `experimental + hdr`) verified live
   via `FeatureSet::SUPPORTED.len()` under each cargo-feature combination.
 
@@ -1046,8 +1046,8 @@ compiling in a fitted model pins a patch and re-validates on bump.
   `ScalarHeadSpec`, `ScalarHeadEval` / `evaluate_scalar_heads`. The bytes-only
   categorical path is the default and byte-for-byte unchanged. Real-data
   parity vs the Python joint-trunk SOTA in
-  `benchmarks/zenpicker_scalar_parity_2026-06-09.md` (5d4e3c5, b313dfe,
-  61b760f, 7b4a734, 673bf0d).
+  `benchmarks/zenpicker_scalar_parity_2026-06-09.md` (9ca7dcd, b313dfe,
+  61b760f, 7b4a734, 4054f7e).
 
 - **`AnalysisFeature::XybBquarterChromaLoss` (id 139, `experimental`)** — the
   favor-XYB-Full discriminant for the XYB chroma-subsampling decision (Full vs
@@ -1160,7 +1160,7 @@ compiling in a fitted model pins a patch and re-validates on bump.
   inputs, grouped 0.25 holdout). HistGB teacher held-out argmin
   **0.476** (overhead 0.063); distilled MLP student (α=1.0) **0.161**
   (overhead 0.108) — WORSE than the direct hard-target MLP **0.216**
-  (`8df4713`); the measured soft↔hard blends (α=1.0, 0.7) are below
+  (`e1e7ab4`); the measured soft↔hard blends (α=1.0, 0.7) are below
   baseline too. This reproduces zentrain's own behavior (its distilled student 0.187 ≪ its teacher
   0.392): the teacher's argmin advantage is a tree-structure property
   the smooth MLP can't absorb on a 5-q-level corpus. The gap is
@@ -1604,7 +1604,7 @@ for cull (`log_pixels`, `log2_pixels`, `log10_pixels`,
 `log_padded_pixels_{8,16,32,64}`) are now removed:
 
 - ids 94..104 (the 11 secondary transforms) retired in commit
-  `e5c3c39` (2026-05-01).
+  `6f74a86` (2026-05-01).
 - ids 57 (`LogPixels`) and 60 (`BitmapBytes`) retired in this
   commit (2026-05-02), after the 4-codec cross-codec ablation on
   the expanded multi-axis corpus confirmed Spearman 1.0 with

@@ -243,11 +243,11 @@ between v2 and v3.
   (not committed).
 - **`FeatureTransform` variant set** beyond `Identity` / `Log` /
   `Log1p`: `SignedLog1p`, `SignedSqrt`, `SignedCbrt`, `ClipThenLog1p`,
-  `WinsorP99`, `QuantileBins` (`ea217f2`); the five stacked variants
+  `WinsorP99`, `QuantileBins` (`0b68f66`); the five stacked variants
   `WinsorThenLog`, `WinsorThenLog1p`, `WinsorThenSignedCbrt`,
-  `SignedCbrtThenWinsor`, `ClipThenLog1pThenWinsor` (`df8190f`); and
+  `SignedCbrtThenWinsor`, `ClipThenLog1pThenWinsor` (`1eef06e`); and
   `YeoJohnson` with a λ-extreme overflow guard + a universal
-  NaN-safety test suite (`0b11215`, `9a9be82`). Transform math mirrors
+  NaN-safety test suite (`915d076`, `21fb329`). Transform math mirrors
   `zentrain/tools/feature_transform_sweep.py` byte-identically so
   bake round-trips match.
 - **`FeatureTransform::Sinusoidal` + a variable-arity (expander)
@@ -261,8 +261,8 @@ between v2 and v3.
   `apply_feature_transforms` contract. `Predictor::predict_with_specs_transformed`
   auto-routes expander bakes; the scalar path raises the new
   `PredictError::UnexpectedExpanderInScalarPipeline { feature_index }`
-  (additive on the `#[non_exhaustive]` enum). (`11bc6c6`, `0bb5ddd`,
-  `dec3854`; PRs #77/#78)
+  (additive on the `#[non_exhaustive]` enum). (`b9173a2`, `e7ee839`,
+  `2b4b1a6`; PRs #77/#78)
 
 ### Fixed
 
@@ -282,8 +282,8 @@ between v2 and v3.
 ### Reverted (pre-publish)
 
 - **Multi-codec shared-trunk picker runtime (ZNPR v3.2)** — briefly
-  added in the unreleased window (`60c646b`, `05f4631`) and reverted
-  (`5886e4d`) before publish: the joint trainer's distillation step
+  added in the unreleased window (`74ec3c3`, `f3690fb`) and reverted
+  (`8a9432a`) before publish: the joint trainer's distillation step
   regressed zenjpeg by −7 pp argmin and no shipped codec consumed the
   runtime path. Header bytes 116..128 returned to
   `reserved: [u32; 3]`. The transfer-learning value is recoverable as

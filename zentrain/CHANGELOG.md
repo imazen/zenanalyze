@@ -33,24 +33,24 @@ inference, safety machinery, and a canonical training pipeline.
 ### Added — runtime crate
 
 - Core inference: `Picker::new` / `predict` / `argmin_masked` /
-  `argmin_masked_in_range` (afb17e9, #14). Hybrid-heads layout —
+  `argmin_masked_in_range` (06531bd, #14). Hybrid-heads layout —
   N categorical cells × K scalar prediction heads — with the
-  bytes-log sub-range exposed for argmin (afb17e9).
+  bytes-log sub-range exposed for argmin (06531bd).
 - v1 binary format: `Model::from_bytes`, magic `ZNPK`, scalar
-  fp32 / fp16 weight storage, manifest sidecar (afb17e9).
+  fp32 / fp16 weight storage, manifest sidecar (06531bd).
 - `argmin_masked_top_k::<K>` + `argmin_masked_top_k_in_range::<K>`
-  for cached second-best picks (612392b, #24).
+  for cached second-best picks (ae2fe4c, #24).
 - `rescue` module: `should_rescue`, `RescuePolicy`,
   `RescueStrategy`, `RescueDecision` — codec-agnostic decision
-  logic for the two-shot pass framework (aefea47, #28).
+  logic for the two-shot pass framework (0386850, #28).
 - `reach_gate_mask` helper — runtime threshold parameter for the
-  `zensim_strict` reach gate (8750ae6, #29).
+  `zensim_strict` reach gate (04abbd6, #29).
 - `Picker::pick_with_confidence` + `pick_with_confidence_in_range`
-  return `(best, log_bytes_gap_to_top_2)` (b3f6253, #35).
+  return `(best, log_bytes_gap_to_top_2)` (2946372, #35).
 - `FeatureBounds` struct + `first_out_of_distribution(features,
   bounds)` runtime OOD gate; codec ANDs the result into its
   constraint mask before argmin and falls through to
-  `RescueStrategy::KnownGoodFallback` on OOD inputs (b3f6253, #35).
+  `RescueStrategy::KnownGoodFallback` on OOD inputs (2946372, #35).
 
 ### Added — wire format / manifest
 
@@ -62,33 +62,33 @@ inference, safety machinery, and a canonical training pipeline.
   `worst_case` top-1 % rows, `per_cell` calibration deltas, `mlp`
   weight-health scan (dead neurons, layer max/median ratio, NaN/Inf
   checks), `feature_bounds` (per-feature `min/p01/p25/p50/p75/p99/max/
-  mean/std`), `train_rows_by_size_zq` (e5fa489 #34, b3f6253 #35,
+  mean/std`), `train_rows_by_size_zq` (c9e0bf8 #34, b3f6253 #35,
   635cdd0 #39).
 - `feature_bounds_p01_p99` lifted to the manifest top level by
   `bake_picker.py` so codecs compile a `FEATURE_BOUNDS:
-  &[FeatureBounds]` const (b3f6253, #35).
+  &[FeatureBounds]` const (2946372, #35).
 - `reach_safety` block (per-target_zq, per-cell reach rate +
   threshold-applied safe mask) for `zensim_strict` bakes
-  (122bdfe, #27).
+  (3797ae6, #27).
 - `safety_profile` and `training_objective` manifest fields
-  (122bdfe, #27).
+  (3797ae6, #27).
 - `categorical_axes` / `scalar_axes` / `scalar_sentinels` in the
-  `hybrid_heads_manifest` (79277c6, #36).
+  `hybrid_heads_manifest` (9d72732, #36).
 
 ### Added — training pipeline (`zentrain/tools/`)
 
 - `train_hybrid.py` — codec-agnostic hybrid-heads training
-  (f76318e #23, 79277c6 #36 made axes configurable). Codec config
+  (d7296da #23, 79277c6 #36 made axes configurable). Codec config
   module exports `PARETO`, `FEATURES`, `OUT_*`, `KEEP_FEATURES`,
   `ZQ_TARGETS`, `parse_config_name`, `CATEGORICAL_AXES`,
   `SCALAR_AXES`, optional `SCALAR_SENTINELS` /
   `SCALAR_DISPLAY_RANGES` / `SAFETY_THRESHOLDS`.
 - `--objective {size_optimal, zensim_strict}` plus
-  `--bytes-quantile`, `--reach-threshold` (122bdfe, #27).
+  `--bytes-quantile`, `--reach-threshold` (3797ae6, #27).
 - `--hidden W,W,W` student-MLP capacity sweep
-  (b3f6253-related work).
+  (2946372-related work).
 - `--strict` / `--allow-unsafe` flags. Auto-strict when
-  `CI` env is set (e5fa489, #34).
+  `CI` env is set (c9e0bf8, #34).
 - `_picker_lib.py` — parallel teacher training (joblib),
   `HISTGB_FAST` / `HISTGB_FULL` presets, dataset cache, sklearn
   `HistGradientBoostingRegressor` is the default backend (we
@@ -97,24 +97,24 @@ inference, safety machinery, and a canonical training pipeline.
 - `feature_ablation.py --method permutation` (default) ranks
   features ~50× faster than retrain-LOO. `--strict` exits 1 when
   any feature shows a negative permutation Δ — overfit-on-noise
-  signal (b3f6253, #35).
+  signal (2946372, #35).
 - `adversarial_probe.py` corner-case spot-check (zeros / huge /
   NaN / Inf / single-feature spike). Exits 1 in `--strict`
-  (b3f6253, #35).
+  (2946372, #35).
 - `size_invariance_probe.py` resizes fixture images across all
   four `size_class` bins and asserts the picker's argmin stays
   stable. Counterpart to `train_hybrid.py`'s `PER_SIZE_TAIL` /
-  `DATA_STARVED_SIZE` violations (635cdd0, #39).
+  `DATA_STARVED_SIZE` violations (dc76f0d, #39).
 - `diagnose_picker.py` — human-readable health report for any
   baked artifact, falls back to a static MLP weight scan on
-  legacy bakes (b3f6253, #35).
+  legacy bakes (2946372, #35).
 - Canonical 6-stage end-to-end command sequence in
-  `tools/README.md` (1454937 #38, 635cdd0 #39).
+  `tools/README.md` (4ea1a37 #38, 635cdd0 #39).
 
 ### Added — bake-time gate
 
 - `bake_picker.py` reads `safety_report.passed` and refuses to
-  bake when false unless `--allow-unsafe` is passed (e5fa489,
+  bake when false unless `--allow-unsafe` is passed (c9e0bf8,
   #34). Defense in depth: `safety_report` is forwarded into
   `.manifest.json` so codec runtime can refuse to load if the
   bake-time `--allow-unsafe` was over-aggressive.
@@ -124,16 +124,16 @@ inference, safety machinery, and a canonical training pipeline.
 - Codec-side wiring tutorial: `FOR_NEW_CODECS.md` (#21, plus
   Step 1.5 added in #39 mandating size-class sweep coverage).
 - `SAFETY_PLANE.md` — two-shot rescue protocol + complete API
-  surface (b3f6253 #35, 635cdd0 #39 added "Size invariance is a
+  surface (2946372 #35, 635cdd0 #39 added "Size invariance is a
   safety property").
 - `tools/README.md` — full pipeline + safety-gate contract +
-  per-flag reference table (1454937 #38).
+  per-flag reference table (4ea1a37 #38).
 - Scaler-convention comment block at all four sites
   (`inference.rs`, `train_hybrid.py`, `train_distill.py`,
   `train_distill_reduced.py`) — clarifies that the bake stores
   sklearn's `scale_` (= std) and inference *multiplies* by it,
   so the picker scales by std rather than normalizing
-  (1454937, #38). The MLP first layer absorbs the discrepancy
+  (4ea1a37, #38). The MLP first layer absorbs the discrepancy
   at training time; do not "fix" the direction in isolation.
 
 ### Shipped models
