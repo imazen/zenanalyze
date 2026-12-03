@@ -39,7 +39,7 @@ serde-wasm-bindgen = "0.6.5"
 # Note: onnx-pb 0.1.4 pins prost ^0.6.1; we match the version so the
 # `Message::encode` trait method resolves to the same crate.
 onnx-pb = { version = "0.1.4", optional = true }
-prost = { version = "0.6.1", optional = true }
+prost = { version = "0.14.6", optional = true }
 serde_json = { version = "1.0.154", optional = true }
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"], optional = true }
 arrow = { version = "60.2.0", default-features = false, optional = true }
