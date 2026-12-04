@@ -40,6 +40,9 @@ use crate::simd_math::{TierMulAdd, fixed_reduce8, rsqrt_stable, rsqrt_stable_sca
 //   target_feature region and lets LLVM autovectorize. The inline
 //   keeps zenanalyze unsafe-free (`unsafe_code = "forbid"`); the
 //   raw intrinsics live behind garb's safe wrappers.
+// `garb::deinterleave` is deprecated in 0.2.x ahead of 0.3.0; keep the tuned
+// 8-pixel vpshufb path until migrating to zenpixels-convert.
+#[allow(deprecated)]
 mod deinterleave_dispatch {
     // Only the x86_64 impls below use `#[arcane]`; on other arches the
     // import is dead and trips `unused_imports` under `-D warnings`.

@@ -16,7 +16,7 @@
 //!
 //! Run: cargo run --release --features experimental,hdr --example sdr_hdr_consistency
 
-use linear_srgb::tf::{linear_to_pq, srgb_to_linear};
+use linear_srgb::default::{linear_to_pq, srgb_to_linear};
 use zenanalyze::analyze_features;
 use zenanalyze::feature::{AnalysisQuery, FeatureSet};
 use zenpixels::{PixelDescriptor, PixelSlice, TransferFunction};

@@ -1629,7 +1629,7 @@ mod feature_vector_tests {
     #[test]
     fn sdr_in_hdr_envelope_matches_sdr_normal() {
         use feature::{AnalysisFeature as AF, AnalysisQuery, FeatureSet};
-        use linear_srgb::tf::{linear_to_pq, srgb_to_linear};
+        use linear_srgb::default::{linear_to_pq, srgb_to_linear};
         use zenpixels::TransferFunction;
 
         let (w, h) = (96u32, 64u32);

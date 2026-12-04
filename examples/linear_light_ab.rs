@@ -24,7 +24,7 @@
 //!     --out /mnt/v/output/imazen-26-features/linear_light_ab_2026-06-14.tsv [--limit N]
 
 use image::ImageReader;
-use linear_srgb::tf::{pq_to_linear, srgb_to_linear};
+use linear_srgb::default::{pq_to_linear, srgb_to_linear};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

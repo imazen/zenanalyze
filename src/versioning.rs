@@ -397,7 +397,7 @@ mod tests {
     /// A PQ-encoded RGB16 HDR case from an sRGB authoring image at `diffuse_white`
     /// nits, with the top quarter pushed into the HDR range by `peak_scale`.
     fn hdr_pq(w: u32, h: u32, diffuse_white: f32, peak_scale: f32) -> Case {
-        use linear_srgb::tf::{linear_to_pq, srgb_to_linear};
+        use linear_srgb::default::{linear_to_pq, srgb_to_linear};
         use zenpixels::TransferFunction;
         let mut u16s: Vec<u16> = Vec::with_capacity((w * h * 3) as usize);
         for y in 0..h {
@@ -426,7 +426,7 @@ mod tests {
     /// the sRGB (and partly the P3) gamut, so the gamut-coverage / wide-gamut
     /// depth features take non-trivial values instead of the in-gamut constant.
     fn hdr_wide_gamut(w: u32, h: u32) -> Case {
-        use linear_srgb::tf::linear_to_pq;
+        use linear_srgb::default::linear_to_pq;
         use zenpixels::{ColorPrimaries, TransferFunction};
         let mut u16s: Vec<u16> = Vec::with_capacity((w * h * 3) as usize);
         for y in 0..h {

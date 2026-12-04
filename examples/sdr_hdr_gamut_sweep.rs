@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::{ImageReader, imageops::FilterType};
-use linear_srgb::tf::{linear_to_pq, srgb_to_linear};
+use linear_srgb::default::{linear_to_pq, srgb_to_linear};
 use zenanalyze::feature::{AnalysisQuery, AnalysisResults, FeatureSet};
 use zenanalyze::{analyze_features, analyze_features_rgb8};
 use zenpixels::hdr::DiffuseWhite;

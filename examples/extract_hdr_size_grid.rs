@@ -6,7 +6,7 @@
 //!
 //! Why not `resize_u16`: it hardcodes the sRGB transfer to linearize, which is
 //! WRONG for PQ/HLG and would corrupt highlights. So this linearizes via the
-//! correct transfer (`linear_srgb::tf::{pq,hlg}_to_linear`), resizes in linear
+//! correct transfer (`linear_srgb::default::{pq,hlg}_to_linear`), resizes in linear
 //! f32 (zenresize Mitchell + `resize_sharpen`), then re-encodes to 16-bit
 //! PQ/HLG. Native size is read straight from the source u16 (no round-trip) so
 //! it matches the `imazen26_hdr_features` native rows exactly.
@@ -23,7 +23,7 @@
 //!     [--out-dir /mnt/v/output/imazen-26-hdr-grid-2026-06-14] [--sharpen 10] [--threads N] [--limit N]
 
 use image::{ImageBuffer, ImageReader, Rgb};
-use linear_srgb::tf::{hlg_to_linear, linear_to_hlg, linear_to_pq, pq_to_linear};
+use linear_srgb::default::{hlg_to_linear, linear_to_hlg, linear_to_pq, pq_to_linear};
 #[cfg(feature = "api")]
 use std::collections::HashMap;
 use std::collections::HashSet;

@@ -21,7 +21,7 @@
 //!
 //! Run: cargo run --release --example bench_linear_repr
 
-use linear_srgb::tf::{pq_to_linear, srgb_to_linear};
+use linear_srgb::default::{pq_to_linear, srgb_to_linear};
 use zenbench::prelude::*;
 
 // Fixed-point BT.601 luma (libwebp/coefficient lineage, sum 220) — the integer

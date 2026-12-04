@@ -80,7 +80,7 @@ fn sdr_scores_same_under_linear_light_below_diffuse_white() {
 /// gamma path crushes the highlight half toward the dark display range.
 #[test]
 fn linear_light_flag_changes_variance_for_hdr_superwhite() {
-    use linear_srgb::tf::linear_to_pq;
+    use linear_srgb::default::linear_to_pq;
     use zenpixels::TransferFunction;
 
     let (w, h) = (64u32, 64u32);
@@ -125,7 +125,7 @@ fn linear_light_flag_changes_variance_for_hdr_superwhite() {
 /// *many* tier features, where the default gamma path display-clips the bright half flat.
 #[test]
 fn linear_light_moves_all_tiers_on_hdr_superwhite() {
-    use linear_srgb::tf::linear_to_pq;
+    use linear_srgb::default::linear_to_pq;
     use zenpixels::TransferFunction;
 
     let (w, h) = (128u32, 128u32);
@@ -199,7 +199,7 @@ fn rgba8_supported() {
 /// decode honors the signal.
 #[test]
 fn honors_signaled_diffuse_white() {
-    use linear_srgb::tf::{linear_to_pq, srgb_to_linear};
+    use linear_srgb::default::{linear_to_pq, srgb_to_linear};
     use std::sync::Arc;
     use zenpixels::hdr::DiffuseWhite;
     use zenpixels::{ColorContext, TransferFunction};
@@ -245,7 +245,7 @@ fn honors_signaled_diffuse_white() {
 #[test]
 fn fetch_f32_preserves_superwhite_where_u8_clips() {
     use crate::row_stream::RowStream;
-    use linear_srgb::tf::linear_to_pq;
+    use linear_srgb::default::linear_to_pq;
     use zenpixels::TransferFunction;
 
     let (w, h) = (8u32, 2u32);
@@ -281,7 +281,7 @@ fn fetch_f32_preserves_superwhite_where_u8_clips() {
 /// linear-light Variance, where the old RGB8-clamp path collapsed both to 255 → ~0.
 #[test]
 fn linear_light_variance_sees_superwhite_highlights() {
-    use linear_srgb::tf::linear_to_pq;
+    use linear_srgb::default::linear_to_pq;
     use zenpixels::TransferFunction;
 
     let (w, h) = (64u32, 64u32);
@@ -335,7 +335,7 @@ fn linear_light_variance_sees_superwhite_highlights() {
 /// and the HDR signal is left to the depth tier's highlight descriptors.
 #[test]
 fn diffuse_white_clip_flattens_superwhite() {
-    use linear_srgb::tf::linear_to_pq;
+    use linear_srgb::default::linear_to_pq;
     use zenpixels::TransferFunction;
 
     let (w, h) = (64u32, 64u32);
