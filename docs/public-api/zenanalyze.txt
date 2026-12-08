@@ -6,26 +6,26 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenanalyze.txt 211 lines (supported surface) | zenanalyze.features.txt 19 added (features: api,experimental,full-budgets,hdr) | zenanalyze.internal.txt 19 lines (19 hidden + 0 excluded-feature)
+# files: zenanalyze.txt 220 lines (supported surface) | zenanalyze.features.txt 25 added (features: api,experimental,full-budgets,hdr) | zenanalyze.internal.txt 19 lines (19 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 3
 #   pub types (struct/enum/trait/alias)        11
-#   pub consts/statics                         39
-#   free functions                             19
-#   inherent methods                           10
+#   pub consts/statics                         38
+#   free functions                             27
+#   inherent methods                           12
 #   struct fields                               2
 #   enum variants                             115
-#   trait roster entries (type × trait)        50
+#   trait roster entries (type × trait)        72
 #   auto-trait-complete types                  11
 #
 # per-module pub lines:
-#   (root)                           58
-#   feature                         134
-#   versioning                        7
+#   (root)                           63
+#   feature                         136
+#   versioning                        9
 
-## items (199 lines)
+## items (208 lines)
 
 pub mod zenanalyze
 pub mod feature
@@ -171,7 +171,8 @@ pub fn feature::AnalysisResults::get_f32(&self, feature::AnalysisFeature) -> cor
 pub fn feature::AnalysisResults::pack(&self) -> alloc::vec::Vec<(u16, f32)>
 pub const fn feature::AnalysisResults::requested(&self) -> feature::FeatureSet
 pub fn feature::AnalysisResults::require(&self, feature::FeatureSet) -> core::result::Result<(), feature::MissingFeatures>
-pub const fn feature::AnalysisResults::source_descriptor(&self) -> zenpixels::descriptor::PixelDescriptor
+pub fn feature::AnalysisResults::source_format(&self) -> &zenpixels::color::PixelFormat
+pub fn feature::AnalysisResults::source_planar_layout(&self) -> core::option::Option<&zenpixels::layout::PlanarLayout>
 pub struct feature::FeatureSet
 pub const feature::FeatureSet::SUPPORTED: Self
 pub const feature::FeatureSet::ZENJPEG_PICKER_V1_1: Self
@@ -200,19 +201,23 @@ pub feature::MissingFeatures::missing: alloc::vec::Vec<u16>
 pub mod versioning
 pub const versioning::REL_TOLERANCE: f32
 pub fn versioning::caret_root(&str) -> &str
-pub fn versioning::descriptor_hash(&zenpixels::buffer::PixelSlice<'_>) -> u64
-pub fn versioning::descriptor_hash_of(&zenpixels::descriptor::PixelDescriptor, core::option::Option<f32>) -> u64
+pub fn versioning::descriptor_hash(&zenpixels::pixel::view::PixelView<'_>) -> u64
+pub fn versioning::descriptor_hash_of(&zenpixels::color::PixelFormat, core::option::Option<f32>) -> u64
 pub fn versioning::feature_version_hash(feature::AnalysisFeature) -> core::option::Option<u64>
 pub fn versioning::feature_version_hash_by_name(&str) -> core::option::Option<u64>
+pub fn versioning::planar_descriptor_hash(&zenpixels::planar::PlanarView<'_>) -> u64
 pub fn versioning::rgb8_srgb_descriptor_hash() -> u64
+pub fn versioning::signal_descriptor_hash(&zenpixels::groups::ImageSignalView<'_>) -> u64
 #[non_exhaustive] pub enum AnalyzeError
 pub AnalyzeError::Convert(alloc::string::String)
 pub AnalyzeError::Internal(alloc::string::String)
 pub AnalyzeError::InvalidInput(alloc::string::String)
 pub AnalyzeError::OutOfMemory
 pub AnalyzeError::OutOfMemory::bytes_requested: core::option::Option<usize>
-pub fn analyze_features(zenpixels::buffer::PixelSlice<'_>, &feature::AnalysisQuery) -> core::result::Result<feature::AnalysisResults, AnalyzeError>
+pub fn analyze_features(zenpixels::pixel::view::PixelView<'_>, &feature::AnalysisQuery) -> core::result::Result<feature::AnalysisResults, AnalyzeError>
 pub fn analyze_features_rgb8(&[u8], u32, u32, &feature::AnalysisQuery) -> feature::AnalysisResults
+pub fn analyze_planar(&zenpixels::planar::PlanarView<'_>, &feature::AnalysisQuery) -> core::result::Result<feature::AnalysisResults, AnalyzeError>
+pub fn analyze_signal(zenpixels::groups::ImageSignalView<'_>, &feature::AnalysisQuery) -> core::result::Result<feature::AnalysisResults, AnalyzeError>
 pub const fn analyzer_version() -> &'static str
 pub fn feature_count() -> usize
 pub const fn feature_defs_version() -> u32
@@ -220,26 +225,30 @@ pub fn feature_id_by_name(&str) -> core::option::Option<u16>
 pub fn feature_id_supported(u16) -> bool
 pub fn feature_ids(&mut [u16]) -> usize
 pub fn feature_name(u16) -> core::option::Option<&'static str>
-pub fn feature_vector(zenpixels::buffer::PixelSlice<'_>, &[u16], &mut [f32]) -> bool
-pub fn feature_vector_all(zenpixels::buffer::PixelSlice<'_>, &mut [f32]) -> bool
+pub fn feature_vector(zenpixels::pixel::view::PixelView<'_>, &[u16], &mut [f32]) -> bool
+pub fn feature_vector_all(zenpixels::pixel::view::PixelView<'_>, &mut [f32]) -> bool
 pub fn feature_vector_packed8(&[u8], u32, u32, usize, u8, &[u16], &mut [f32]) -> bool
 pub fn feature_vector_packed8_all(&[u8], u32, u32, usize, u8, &mut [f32]) -> bool
+pub fn feature_vector_planar(&zenpixels::planar::PlanarView<'_>, &[u16], &mut [f32]) -> bool
+pub fn feature_vector_planar_all(&zenpixels::planar::PlanarView<'_>, &mut [f32]) -> bool
+pub fn feature_vector_signal(zenpixels::groups::ImageSignalView<'_>, &[u16], &mut [f32]) -> bool
+pub fn feature_vector_signal_all(zenpixels::groups::ImageSignalView<'_>, &mut [f32]) -> bool
 pub fn resolve_feature_ids<S: core::convert::AsRef<str>>(&[S]) -> core::option::Option<alloc::vec::Vec<u16>>
 pub fn try_analyze_features_rgb8(&[u8], u32, u32, &feature::AnalysisQuery) -> core::result::Result<feature::AnalysisResults, AnalyzeError>
 
 ## trait impls (11 types)
 
-AnalyzeError: Debug, Display, Error
-feature::AnalysisFeature: Clone, Copy, Debug, Eq, Hash, PartialEq
-feature::AnalysisQuery: Clone, Debug
-feature::AnalysisResults: Debug
-feature::FeatureSet: Clone, Copy, Debug, Default, Eq, Hash, IntoIterator, PartialEq
-feature::FeatureSetIter: Iterator
-feature::FeatureValue: Clone, Copy, Debug, From<bool>, From<f32>, From<u32>, From<u64>, PartialEq
-feature::ImageGeometry: Clone, Copy, Debug
-feature::MissingFeatures: Clone, Debug, Display, Eq, Error, PartialEq
-feature::PackError: Clone, Debug, Display, Eq, Error, PartialEq
-feature::TransformHint: Clone, Copy, Debug, Eq, Hash, PartialEq
+AnalyzeError: Debug, Display, Error, Forget, Move
+feature::AnalysisFeature: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
+feature::AnalysisQuery: Clone, Debug, Forget, Move
+feature::AnalysisResults: Debug, Forget, Move
+feature::FeatureSet: Clone, Copy, Debug, Default, Eq, Forget, Hash, IntoIterator, Move, PartialEq
+feature::FeatureSetIter: Forget, Iterator, Move
+feature::FeatureValue: Clone, Copy, Debug, Forget, From<bool>, From<f32>, From<u32>, From<u64>, Move, PartialEq
+feature::ImageGeometry: Clone, Copy, Debug, Forget, Move
+feature::MissingFeatures: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq
+feature::PackError: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq
+feature::TransformHint: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
 
 ## auto traits
 

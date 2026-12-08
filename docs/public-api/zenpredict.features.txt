@@ -16,7 +16,7 @@
 #   inherent methods                           44
 #   struct fields                              55
 #   enum variants                              22
-#   trait roster entries (type × trait)       103
+#   trait roster entries (type × trait)       145
 #   auto-trait-complete types                  21
 #
 # per-module pub lines:
@@ -219,27 +219,27 @@ pub type OutputBound = FeatureBound
 
 ## trait impls (21 types)
 
-CellHint: Clone, Copy, Debug, Default, PartialEq, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
-EncodeBudget: Clone, Copy, Debug, Default, Eq, PartialEq
-FallbackEntry: Clone, Copy, Debug, Default, PartialEq, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
-Header: Clone, Copy, Debug, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
-LayerEntry: Clone, Copy, Debug, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
-PreArgminDecision: Clone, Copy, Debug, PartialEq
-QualityTarget: Clone, Copy, Debug, PartialEq
-SafetyCompact: Clone, Copy, Debug, Default, PartialEq, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
-SafetyProfile: Clone, Copy, Debug, Eq, PartialEq
-Section: Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
-Trial: Clone, Copy, Debug, PartialEq
-UnachievableZone: Clone, Copy, Debug, PartialEq
-UnachievableZones: Clone, Debug, Default, PartialEq
-ZoneFallback: Clone, Copy, Debug, PartialEq
-input_program::DamageShape: Clone, Copy, Debug, PartialEq
-input_program::InputOp: Clone, Copy, Debug, PartialEq
-input_program::InputProgram: Clone, Debug, PartialEq
-input_program::ReferenceGate: Clone, Copy, Debug, PartialEq
-rescue::RescueDecision: Clone, Copy, Debug, Eq, PartialEq
-rescue::RescuePolicy: Clone, Copy, Debug, Default
-rescue::RescueStrategy: Clone, Copy, Debug, Eq, PartialEq
+CellHint: Clone, Copy, Debug, Default, Forget, Move, PartialEq, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
+EncodeBudget: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+FallbackEntry: Clone, Copy, Debug, Default, Forget, Move, PartialEq, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
+Header: Clone, Copy, Debug, Forget, Move, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
+LayerEntry: Clone, Copy, Debug, Forget, Move, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
+PreArgminDecision: Clone, Copy, Debug, Forget, Move, PartialEq
+QualityTarget: Clone, Copy, Debug, Forget, Move, PartialEq
+SafetyCompact: Clone, Copy, Debug, Default, Forget, Move, PartialEq, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
+SafetyProfile: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+Section: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
+Trial: Clone, Copy, Debug, Forget, Move, PartialEq
+UnachievableZone: Clone, Copy, Debug, Forget, Move, PartialEq
+UnachievableZones: Clone, Debug, Default, Forget, Move, PartialEq
+ZoneFallback: Clone, Copy, Debug, Forget, Move, PartialEq
+input_program::DamageShape: Clone, Copy, Debug, Forget, Move, PartialEq
+input_program::InputOp: Clone, Copy, Debug, Forget, Move, PartialEq
+input_program::InputProgram: Clone, Debug, Forget, Move, PartialEq
+input_program::ReferenceGate: Clone, Copy, Debug, Forget, Move, PartialEq
+rescue::RescueDecision: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+rescue::RescuePolicy: Clone, Copy, Debug, Default, Forget, Move
+rescue::RescueStrategy: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
 
 ## auto traits
 

@@ -36,7 +36,7 @@ use std::process::ExitCode;
 use std::thread;
 use zenanalyze::analyze_features;
 use zenanalyze::feature::{AnalysisFeature, AnalysisQuery, FeatureSet, FeatureValue};
-use zenpixels::{ColorPrimaries, PixelDescriptor, PixelSlice, TransferFunction};
+use zenpixels::{HlgMode, PixelFormat, PixelView, Primaries, Transfer};
 use zenresize::{Filter, ResizeConfig, Resizer};
 
 /// Longest-edge downscale targets (log-spaced ~1.25×). Downscale-only; native
@@ -63,17 +63,17 @@ fn read_cicp(bytes: &[u8]) -> Option<(u8, u8)> {
     None
 }
 
-fn map_primaries(code: u8) -> ColorPrimaries {
+fn map_primaries(code: u8) -> Primaries {
     match code {
-        9 => ColorPrimaries::Bt2020,
-        12 => ColorPrimaries::DisplayP3,
-        _ => ColorPrimaries::Bt709,
+        9 => Primaries::Bt2020,
+        12 => Primaries::DisplayP3,
+        _ => Primaries::Bt709,
     }
 }
-fn map_transfer(code: u8) -> TransferFunction {
+fn map_transfer(code: u8) -> Transfer {
     match code {
-        18 => TransferFunction::Hlg,
-        _ => TransferFunction::Pq,
+        18 => Transfer::Hlg(HlgMode::Scene),
+        _ => Transfer::Pq,
     }
 }
 
@@ -159,12 +159,12 @@ fn emit_row(
     cclass: &str,
     pc: u8,
     tc: u8,
-    desc: PixelDescriptor,
+    desc: &PixelFormat,
     cols: &[AnalysisFeature],
     query: &AnalysisQuery,
 ) -> bool {
     let bytes: Vec<u8> = u16s.iter().flat_map(|&v| v.to_ne_bytes()).collect();
-    let slice = match PixelSlice::new(&bytes, w, h, (w * 6) as usize, desc) {
+    let slice = match PixelView::new(&bytes, w, h, (w * 6) as usize, desc) {
         Ok(s) => s,
         Err(_) => return false,
     };
@@ -215,9 +215,11 @@ fn process_source(
     };
     let (sw, sh) = (img.width(), img.height());
     let src_u16 = img.into_raw();
-    let desc = PixelDescriptor::RGB16
+    let desc = PixelFormat::RGB16_SRGB
         .with_transfer(map_transfer(tc))
-        .with_primaries(map_primaries(pc));
+        .unwrap()
+        .with_primaries(map_primaries(pc))
+        .unwrap();
     let stem = path
         .file_name()
         .map(|s| s.to_string_lossy().trim_end_matches(".hdr.png").to_string())
@@ -230,7 +232,7 @@ fn process_source(
 
     // Native — from the original u16, no transfer round-trip.
     if emit_row(
-        &mut rows, &src_u16, sw, sh, &stem, &cclass, pc, tc, desc, cols, query,
+        &mut rows, &src_u16, sw, sh, &stem, &cclass, pc, tc, &desc, cols, query,
     ) {
         ok += 1;
     } else {
@@ -254,13 +256,13 @@ fn process_source(
         let cfg = ResizeConfig::builder(sw, sh, dw, dh)
             .filter(Filter::Mitchell)
             .resize_sharpen(sharpen)
-            .format(PixelDescriptor::RGBF32_LINEAR)
+            .format(PixelFormat::RGBF32_LINEAR)
             .build();
         let lin_out = Resizer::new(&cfg).resize_f32(&lin_full);
         let out_u16: Vec<u16> = lin_out.iter().map(|&l| from_linear(l, tc)).collect();
         let variant = format!("{stem}.scale{dw}x{dh}");
         if emit_row(
-            &mut rows, &out_u16, dw, dh, &variant, &cclass, pc, tc, desc, cols, query,
+            &mut rows, &out_u16, dw, dh, &variant, &cclass, pc, tc, &desc, cols, query,
         ) {
             ok += 1;
         } else {

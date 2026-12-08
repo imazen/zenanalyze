@@ -35,7 +35,7 @@
 
 use zenanalyze::feature::{AnalysisQuery, FeatureSet};
 use zenbench::prelude::*;
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 
 #[path = "../examples/common/mod.rs"]
 mod common;
@@ -46,12 +46,12 @@ const DEFAULT_HF_MAX_BLOCKS: usize = 1_024;
 
 fn run_internal(rgb: &[u8], side: u32, pb: usize, hf: usize) {
     let iq = AnalysisQuery::__internal_with_overrides(FeatureSet::SUPPORTED, pb, hf);
-    let slice = PixelSlice::new(
+    let slice = PixelView::new(
         rgb,
         side,
         side,
         side as usize * 3,
-        PixelDescriptor::RGB8_SRGB,
+        &zenpixels::formats::RGB8_SRGB,
     )
     .unwrap();
     std::hint::black_box(zenanalyze::__analyze_internal(slice, &iq)).unwrap();

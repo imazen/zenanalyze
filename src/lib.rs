@@ -197,7 +197,10 @@ pub(crate) mod xyb_color_loss;
 #[cfg(feature = "api")]
 mod offer;
 #[cfg(feature = "api")]
-pub use offer::{extract_offer, offer_for_request};
+pub use offer::{
+    extract_offer, extract_offer_planar, extract_offer_signal, extract_offer_view,
+    offer_for_request, offer_for_request_planar, offer_for_request_signal, offer_for_request_view,
+};
 
 /// Content-hash feature versioning + the golden test set ([`versioning`]).
 pub mod versioning;
@@ -228,7 +231,11 @@ mod simd_math;
 
 use core::fmt;
 
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::{
+    AlphaMode, ChannelOrder, ColorSpace, ImageSignalView, PixelFormat, PixelView, PlanarView,
+    PlaneRole, Primaries, SampleLayout, SignalRange, Transfer,
+};
+use zenpixels_convert::reconstruct_planar_to_buf;
 
 use row_stream::RowStream;
 
@@ -403,167 +410,151 @@ impl core::error::Error for AnalyzeError {}
 /// - [`AnalyzeError::Internal`] for unexpected failures (e.g. a
 ///   malformed `PixelSlice` whose row stride doesn't match its
 ///   declared format).
-pub fn analyze_features(
-    slice: PixelSlice<'_>,
-    query: &feature::AnalysisQuery,
-) -> Result<feature::AnalysisResults, AnalyzeError> {
-    let features = query.features();
-    let pal = features.intersects(feature::PAL_NEEDED_BY);
-    let t2 = features.intersects(feature::TIER2_FEATURES);
-    let t3 = features.intersects(feature::T3_NEEDED_BY);
-    // Sub-tier gate: run the per-block DCT pass only when at least
-    // one DCT-derived feature was requested. When false but `t3` is
-    // true the cheap luma-histogram pass still runs (entropy /
-    // line-art) but the ~0.97 ms-per-Mpx DCT walk is skipped.
-    let dct = features.intersects(feature::DCT_NEEDED_BY);
-    let alpha = features.intersects(feature::ALPHA_FEATURES);
-    // Strict-equality grayscale classifier (R == G == B for every
-    // pixel). Runtime axis like `run_depth` — independent of the
-    // const-bool tier dispatch. Walks rows with early exit on the
-    // first non-gray row; sub-microsecond on colored images.
-    let run_strict_gray = features.contains(feature::AnalysisFeature::IsGrayscale);
+struct DispatchPlan {
+    features: feature::FeatureSet,
+    pal: bool,
+    t2: bool,
+    t3: bool,
+    dct: bool,
+    alpha: bool,
+    run_strict_gray: bool,
+    run_xyb444: bool,
+    run_xyb_bq: bool,
+    run_csl: bool,
+    palette_full_required: bool,
+    palette_wants_grayscale: bool,
+    tier1_wants_laplacian: bool,
+    tier1_full_kernel: bool,
+    tier1_wants_skin: bool,
+    run_depth: bool,
+    run_linear_light: bool,
+    run_clip: bool,
+    pixel_budget: usize,
+    hf_max_blocks: usize,
+}
 
-    // RGB8-derived XYB color-loss features (experimental). Computed from the
-    // tier `RowStream` (works for any pixel format), not a post-step — so the
-    // generic `analyze_features` path produces them too, not just the RGB8
-    // convenience wrapper. Runtime axes like `run_strict_gray`.
-    #[cfg(feature = "experimental")]
-    let run_xyb444 = features.contains(feature::AnalysisFeature::Xyb444ColorLoss);
-    #[cfg(not(feature = "experimental"))]
-    let run_xyb444 = false;
-    #[cfg(feature = "experimental")]
-    let run_xyb_bq = features.contains(feature::AnalysisFeature::XybBquarterChromaLoss);
-    #[cfg(not(feature = "experimental"))]
-    let run_xyb_bq = false;
-    #[cfg(feature = "experimental")]
-    let run_csl = features.contains(feature::AnalysisFeature::ChromaSubsampleDctLoss);
-    #[cfg(not(feature = "experimental"))]
-    let run_csl = false;
+impl DispatchPlan {
+    fn from_query(query: &feature::AnalysisQuery) -> Self {
+        let features = query.features();
+        let pal = features.intersects(feature::PAL_NEEDED_BY);
+        let t2 = features.intersects(feature::TIER2_FEATURES);
+        let t3 = features.intersects(feature::T3_NEEDED_BY);
+        let dct = features.intersects(feature::DCT_NEEDED_BY);
+        let alpha = features.intersects(feature::ALPHA_FEATURES);
+        let run_strict_gray = features.contains(feature::AnalysisFeature::IsGrayscale);
 
-    // Pick the palette path: full-precision scan if any "exact count"
-    // palette feature was requested; otherwise the early-exit scan
-    // (much faster on photographic content). Computed once per call;
-    // analyze_specialized_raw const-folds nothing on this axis.
-    let palette_full_required = features.intersects(feature::PALETTE_FULL_FEATURES);
-    // GrayscaleScore lives on the palette tier (full-scan, 100 %
-    // coverage) but its per-pixel max/min gate isn't free — only run
-    // the gate when the caller actually requested it.
-    let palette_wants_grayscale = features.contains(feature::AnalysisFeature::GrayscaleScore);
+        #[cfg(feature = "experimental")]
+        let run_xyb444 = features.contains(feature::AnalysisFeature::Xyb444ColorLoss);
+        #[cfg(not(feature = "experimental"))]
+        let run_xyb444 = false;
+        #[cfg(feature = "experimental")]
+        let run_xyb_bq = features.contains(feature::AnalysisFeature::XybBquarterChromaLoss);
+        #[cfg(not(feature = "experimental"))]
+        let run_xyb_bq = false;
+        #[cfg(feature = "experimental")]
+        let run_csl = features.contains(feature::AnalysisFeature::ChromaSubsampleDctLoss);
+        #[cfg(not(feature = "experimental"))]
+        let run_csl = false;
 
-    // Tier 1 dispatch: skip the separate Laplacian SIMD row pass
-    // when LaplacianVariance isn't requested. Load-bearing for
-    // orchestrator-style callers like zenjpeg's ADAPTIVE_FEATURES,
-    // which doesn't ask for LaplacianVariance and currently pays
-    // the full cost of the separate SIMD row walk anyway.
-    // Trigger the laplacian SIMD pass on the variance feature OR
-    // any of the percentile variants (#42 / #49). Without the P*
-    // additions, requesting only `LaplacianVariancePeak` would skip
-    // the whole histogram pass and leave RawAnalysis at zeros,
-    // bypassing the per-feature minimum-sample-count floor (#49).
-    let tier1_wants_laplacian = features.intersects(
-        feature::FeatureSet::new()
-            .with(feature::AnalysisFeature::LaplacianVariance)
-            .with(feature::AnalysisFeature::LaplacianVarianceP50)
-            .with(feature::AnalysisFeature::LaplacianVarianceP75)
-            .with(feature::AnalysisFeature::LaplacianVarianceP90)
-            .with(feature::AnalysisFeature::LaplacianVarianceP99)
-            .with(feature::AnalysisFeature::LaplacianVariancePeak),
-    );
+        let palette_full_required = features.intersects(feature::PALETTE_FULL_FEATURES);
+        let palette_wants_grayscale = features.contains(feature::AnalysisFeature::GrayscaleScore);
 
-    // Tier 1 full-kernel gate: flip on for `Variance` /
-    // `Colourfulness` / `EdgeSlopeStdev` / `LaplacianVariance` — the
-    // accumulators inside `accumulate_row_simd`'s `if FULL` block.
-    // See `feature::TIER1_FULL_FEATURES`.
-    let tier1_full_kernel = features.intersects(feature::TIER1_FULL_FEATURES);
-    // Tier 1 skin-gate: peeled off `wants_full_kernel` so callers
-    // that only want `SkinToneFraction` don't pay for Variance /
-    // Colourfulness / edge-slope, and vice versa. The BT.601 chroma
-    // matrix + Chai-Ngan thresholds spent 12 vmovups + 13 broadcasts
-    // of register-spill traffic when bundled — see `cargo asm` audit.
-    let tier1_wants_skin = features.intersects(feature::TIER1_SKIN_FEATURES);
+        let tier1_wants_laplacian = features.intersects(
+            feature::FeatureSet::new()
+                .with(feature::AnalysisFeature::LaplacianVariance)
+                .with(feature::AnalysisFeature::LaplacianVarianceP50)
+                .with(feature::AnalysisFeature::LaplacianVarianceP75)
+                .with(feature::AnalysisFeature::LaplacianVarianceP90)
+                .with(feature::AnalysisFeature::LaplacianVarianceP99)
+                .with(feature::AnalysisFeature::LaplacianVariancePeak),
+        );
+        let tier1_full_kernel = features.intersects(feature::TIER1_FULL_FEATURES);
+        let tier1_wants_skin = features.intersects(feature::TIER1_SKIN_FEATURES);
+        let run_depth = features.intersects(feature::DEPTH_FEATURES);
+        let run_linear_light = query.linear_light();
+        let run_clip = run_linear_light && query.diffuse_white_clip();
 
-    // Depth tier is a runtime axis (not const-bool) — adding it to
-    // the 16-arm dispatch would double to 32 arms for one extra
-    // pass with negligible LLVM monomorphization wins. The depth
-    // tier reads source bytes directly, no shared inner loop with
-    // T1/T2/T3 to specialize, so a runtime branch costs nothing.
-    let run_depth = features.intersects(feature::DEPTH_FEATURES);
-    // Linear-light opt-in. When on, the RowStream emits diffuse-white-normalized
-    // linear RGB8 (decode → ×anchor → display range), so EVERY content tier
-    // reads envelope-normalized bytes in its existing combined pass and an HDR
-    // envelope carrying SDR content yields the same features as plain SDR. Off
-    // by default — the default path keeps its zero-copy fast paths and pays
-    // nothing.
-    let run_linear_light = query.linear_light();
-    // Diffuse-white-clip mode (clip-and-separate): only meaningful with
-    // linear-light, where it clamps the content tiers at diffuse white.
-    let run_clip = run_linear_light && query.diffuse_white_clip();
-    // Source descriptor — captured up front so we can hand it back to
-    // codecs verbatim via `AnalysisResults::source_descriptor()` even
-    // after the analyzer's RowConverter / RowStream consumes the slice.
-    let source_descriptor = slice.descriptor();
-
-    // #49 intrinsic tiny-input handling: capture a packed copy of the source
-    // NOW — before the dispatch below consumes `slice` — when the input is
-    // below the percentile/windowed feature sample floors in either axis, so we
-    // can mirror-tile and recover the would-be-NaN features after the native
-    // pass. Works for any packed descriptor (so a u16 source recovers exactly
-    // like its u8 promotion — the `u16 ≡ u8` invariant holds at tiny sizes);
-    // for the RGB8 picker path the tiled bytes are byte-identical to the
-    // zentrain `tile_fill` reference. `stride >= row_bytes` skips anything
-    // sub-sampled where a packed per-pixel copy wouldn't be well-defined.
-    let in_w = slice.width();
-    let in_h = slice.rows();
-    let in_bpp = source_descriptor.bytes_per_pixel();
-    let in_row_bytes = in_w as usize * in_bpp;
-    let tiny_src: Option<Vec<u8>> =
-        if in_w.min(in_h) < MIN_TILE_DIM && in_bpp > 0 && slice.stride() >= in_row_bytes {
-            let mut buf = Vec::with_capacity(in_row_bytes * in_h as usize);
-            for y in 0..in_h {
-                buf.extend_from_slice(&slice.row(y)[..in_row_bytes]);
-            }
-            Some(buf)
+        let pixel_budget = if cfg!(feature = "full-budgets") {
+            usize::MAX
         } else {
-            None
+            feature::DEFAULT_PIXEL_BUDGET
+        };
+        let hf_max_blocks = if cfg!(feature = "full-budgets") {
+            4096
+        } else {
+            feature::DEFAULT_HF_MAX_BLOCKS
         };
 
-    // Experimental full-budget extraction (cfg `full-budgets`): const-folds to
-    // MAX sampling so chroma/percentile features see every pixel. Off by
-    // default → byte-identical to the crate-invariant DEFAULT budget.
-    let _pixel_budget = if cfg!(feature = "full-budgets") {
-        usize::MAX
+        Self {
+            features,
+            pal,
+            t2,
+            t3,
+            dct,
+            alpha,
+            run_strict_gray,
+            run_xyb444,
+            run_xyb_bq,
+            run_csl,
+            palette_full_required,
+            palette_wants_grayscale,
+            tier1_wants_laplacian,
+            tier1_full_kernel,
+            tier1_wants_skin,
+            run_depth,
+            run_linear_light,
+            run_clip,
+            pixel_budget,
+            hf_max_blocks,
+        }
+    }
+}
+
+pub fn analyze_features(
+    view: PixelView<'_>,
+    query: &feature::AnalysisQuery,
+) -> Result<feature::AnalysisResults, AnalyzeError> {
+    let plan = DispatchPlan::from_query(query);
+    let source_format = view.format().clone();
+
+    let in_w = view.width();
+    let in_h = view.height();
+    let in_bpp = source_format.layout().bytes_per_pixel();
+    let in_row_bytes = in_w as usize * in_bpp;
+    let tiny_src: Option<Vec<u8>> = if in_w.min(in_h) < MIN_TILE_DIM && in_bpp > 0 {
+        let mut buf = Vec::with_capacity(in_row_bytes * in_h as usize);
+        for y in 0..in_h {
+            buf.extend_from_slice(&view.row(y)[..in_row_bytes]);
+        }
+        Some(buf)
     } else {
-        feature::DEFAULT_PIXEL_BUDGET
+        None
     };
-    let _hf_max_blocks = if cfg!(feature = "full-budgets") {
-        4096
-    } else {
-        feature::DEFAULT_HF_MAX_BLOCKS
-    };
+
     macro_rules! dispatch {
         ($pal:literal, $t2:literal, $t3:literal, $a:literal) => {{
             let (raw, geometry) = analyze_specialized_raw::<$pal, $t2, $t3, $a>(
-                slice,
-                _pixel_budget,
-                _hf_max_blocks,
-                palette_full_required,
-                palette_wants_grayscale,
-                tier1_wants_laplacian,
-                tier1_full_kernel,
-                tier1_wants_skin,
-                run_depth,
-                dct,
-                run_strict_gray,
-                run_xyb444,
-                run_xyb_bq,
-                run_csl,
-                run_linear_light,
-                run_clip,
+                view,
+                plan.pixel_budget,
+                plan.hf_max_blocks,
+                plan.palette_full_required,
+                plan.palette_wants_grayscale,
+                plan.tier1_wants_laplacian,
+                plan.tier1_full_kernel,
+                plan.tier1_wants_skin,
+                plan.run_depth,
+                plan.dct,
+                plan.run_strict_gray,
+                plan.run_xyb444,
+                plan.run_xyb_bq,
+                plan.run_csl,
+                plan.run_linear_light,
+                plan.run_clip,
             )?;
-            raw.into_results(features, geometry, source_descriptor)
+            raw.into_results(plan.features, geometry, source_format.clone(), None)
         }};
     }
-    let mut results = match (pal, t2, t3, alpha) {
+    let mut results = match (plan.pal, plan.t2, plan.t3, plan.alpha) {
         (false, false, false, false) => dispatch!(false, false, false, false),
         (false, false, false, true) => dispatch!(false, false, false, true),
         (false, false, true, false) => dispatch!(false, false, true, false),
@@ -582,26 +573,13 @@ pub fn analyze_features(
         (true, true, true, true) => dispatch!(true, true, true, true),
     };
 
-    // #49 recovery (native-primary): if any requested feature was dropped (NaN)
-    // by a sample floor on this too-small input, mirror-tile the captured source
-    // up to >= MIN_TILE_DIM and fill ONLY the dropped features from the tiled
-    // pass — every value that survived natively is kept exactly as-is. The tiled
-    // dims are >= MIN_TILE_DIM in both axes, so the recursive call never re-tiles
-    // (its own `tiny_src` capture is `None`). Training and inference go through
-    // this same path, so they see identical features at any size with zero
-    // external handling.
     if let Some(src) = tiny_src
-        && features.iter().any(|f| results.get(f).is_none())
-        // `None` for a degenerate zero-dimension input or a projected output
-        // beyond MIRROR_TILE_MAX_OUTPUT_BYTES (see mirror_tile_packed) — treated
-        // exactly like any other recovery failure below: silently skipped,
-        // leaving the natively-computed (possibly NaN) values as-is.
+        && plan.features.iter().any(|f| results.get(f).is_none())
         && let Some((tiled, tw, th)) = mirror_tile_packed(&src, in_w, in_h, in_bpp, MIN_TILE_DIM)
-        && let Ok(tiled_slice) =
-            PixelSlice::new(&tiled, tw, th, tw as usize * in_bpp, source_descriptor)
-        && let Ok(tiled_results) = analyze_features(tiled_slice, query)
+        && let Ok(tiled_view) = PixelView::new(&tiled, tw, th, tw as usize * in_bpp, &source_format)
+        && let Ok(tiled_results) = analyze_features(tiled_view, query)
     {
-        for f in features.iter() {
+        for f in plan.features.iter() {
             if results.get(f).is_none()
                 && let Some(v) = tiled_results.get_f32(f)
                 && v.is_finite()
@@ -614,55 +592,235 @@ pub fn analyze_features(
     Ok(results)
 }
 
-/// Minimum width/height (px) below which the percentile / windowed content
-/// features (`laplacian_variance_p*`, `aq_map_p*`, `noise_floor_*`,
-/// `quant_survival_*`, `info_weight_p90`, `luma_kurtosis`, …) lack the sample
-/// / block count their estimators need and would otherwise be dropped
-/// (zenanalyze #49). [`analyze_features`] internally mirror-tiles any RGB8
-/// input below this in either axis up to `>= MIN_TILE_DIM` and fills only the
-/// would-be-NaN features from the tiled pass, so callers get content-aware
-/// features at ANY size with zero external handling.
-///
-/// 128 was chosen by measurement: mirror-tiling to 96 px already recovers all
-/// extracted features; 128 is a safe margin (audit
-/// `/mnt/v/output/picker-feature-size-audit-2026-06-28`).
-const MIN_TILE_DIM: u32 = 128;
+fn representative_planar_format(planar: &PlanarView<'_>) -> PixelFormat {
+    let has_alpha = planar.plane_by_role(PlaneRole::Alpha).is_some();
+    let is_mono = planar.plane_by_role(PlaneRole::Y).is_some()
+        && planar.plane_by_role(PlaneRole::Cb).is_none()
+        && planar.plane_by_role(PlaneRole::Cr).is_none()
+        && planar.plane_by_role(PlaneRole::CbCr).is_none()
+        && planar.plane_by_role(PlaneRole::CrCb).is_none();
 
-/// Hard ceiling on `mirror_tile_packed`'s output allocation. A genuinely tiny
-/// input (both axes small) tops out around `min_dim * min_dim * bpp` (~49 KiB
-/// for RGB8 at `MIN_TILE_DIM`); this budget is orders of magnitude above that
-/// for headroom on legitimate thin-but-moderate images, while still refusing
-/// a degenerate 1-pixel-wide-by-millions-tall (or vice versa) input, whose
-/// already-huge axis passes through unmultiplied but would still multiply the
-/// tiny axis up to `min_dim`x — an INFALLIBLE `vec![0u8; …]` that could
-/// otherwise reach gigabytes from a tiny raw buffer (zenanalyze #49 recovery
-/// pass is a best-effort NaN-feature fill, not a resizer — skipping it on a
-/// pathological shape is a strictly better outcome than an unbounded alloc).
+    let (sample, packing) = planar
+        .plane_by_role(PlaneRole::Y)
+        .or_else(|| planar.plane_by_role(PlaneRole::R))
+        .or_else(|| planar.planes().first().copied())
+        .map(|p| (p.format().sample(), p.format().packing()))
+        .unwrap_or((zenpixels::SampleType::U8, zenpixels::BitPacking::Full));
+
+    let order = match (is_mono, has_alpha) {
+        (true, true) => ChannelOrder::GrayAlpha,
+        (true, false) => ChannelOrder::Gray,
+        (false, true) => ChannelOrder::Rgba,
+        (false, false) => ChannelOrder::Rgb,
+    };
+    let layout = SampleLayout::new(sample, order)
+        .try_with_packing(packing)
+        .unwrap_or_else(|_| SampleLayout::new(sample, order));
+
+    let alpha = if has_alpha {
+        match planar.effective_alpha() {
+            Some(AlphaMode::Premultiplied) => AlphaMode::Premultiplied,
+            Some(AlphaMode::Opaque) => AlphaMode::Opaque,
+            _ => AlphaMode::Straight,
+        }
+    } else {
+        AlphaMode::None
+    };
+    let range = planar.effective_range().unwrap_or(SignalRange::Full);
+
+    let color = match planar.color() {
+        Some(ColorSpace::Gray {
+            transfer,
+            diffuse_white,
+            ..
+        }) if is_mono => ColorSpace::Gray {
+            transfer: *transfer,
+            range,
+            alpha,
+            diffuse_white: *diffuse_white,
+        },
+        Some(ColorSpace::Gray {
+            transfer,
+            diffuse_white,
+            ..
+        }) => ColorSpace::Rgb {
+            primaries: Primaries::Bt709,
+            transfer: *transfer,
+            range,
+            alpha,
+            diffuse_white: *diffuse_white,
+        },
+        Some(ColorSpace::Rgb {
+            primaries,
+            transfer,
+            diffuse_white,
+            ..
+        }) if !is_mono => ColorSpace::Rgb {
+            primaries: *primaries,
+            transfer: *transfer,
+            range,
+            alpha,
+            diffuse_white: *diffuse_white,
+        },
+        Some(ColorSpace::Rgb {
+            transfer,
+            diffuse_white,
+            ..
+        }) => ColorSpace::Gray {
+            transfer: *transfer,
+            range,
+            alpha,
+            diffuse_white: *diffuse_white,
+        },
+        Some(ColorSpace::RgbCustom {
+            primaries,
+            transfer,
+            diffuse_white,
+            ..
+        }) if !is_mono => {
+            ColorSpace::rgb_custom(**primaries, *transfer, range, alpha, *diffuse_white)
+        }
+        _ if is_mono => ColorSpace::Gray {
+            transfer: Transfer::Srgb,
+            range,
+            alpha,
+            diffuse_white: None,
+        },
+        _ => ColorSpace::Rgb {
+            primaries: Primaries::Bt709,
+            transfer: Transfer::Srgb,
+            range,
+            alpha,
+            diffuse_white: None,
+        },
+    };
+
+    PixelFormat::new(layout, color).unwrap_or(PixelFormat::RGB8_SRGB)
+}
+
+/// Run the analyzer directly over a [`PlanarView`] (YCbCr 4:2:0/4:2:2/4:4:4,
+/// semi-planar NV12/P010, planar RGB, Y400 monochrome, optional Alpha plane)
+/// using seam-free banded streaming with zero full-frame allocation.
+pub fn analyze_planar(
+    planar: &PlanarView<'_>,
+    query: &feature::AnalysisQuery,
+) -> Result<feature::AnalysisResults, AnalyzeError> {
+    let plan = DispatchPlan::from_query(query);
+    let source_format = representative_planar_format(planar);
+    let source_planar_layout = Some(planar.layout());
+
+    macro_rules! dispatch_planar {
+        ($pal:literal, $t2:literal, $t3:literal, $a:literal) => {{
+            let (raw, geometry) = analyze_planar_specialized_raw::<$pal, $t2, $t3, $a>(
+                planar,
+                plan.pixel_budget,
+                plan.hf_max_blocks,
+                plan.palette_full_required,
+                plan.palette_wants_grayscale,
+                plan.tier1_wants_laplacian,
+                plan.tier1_full_kernel,
+                plan.tier1_wants_skin,
+                plan.run_depth,
+                plan.dct,
+                plan.run_strict_gray,
+                plan.run_xyb444,
+                plan.run_xyb_bq,
+                plan.run_csl,
+                plan.run_linear_light,
+                plan.run_clip,
+            )?;
+            raw.into_results(
+                plan.features,
+                geometry,
+                source_format.clone(),
+                source_planar_layout.clone(),
+            )
+        }};
+    }
+    let mut results = match (plan.pal, plan.t2, plan.t3, plan.alpha) {
+        (false, false, false, false) => dispatch_planar!(false, false, false, false),
+        (false, false, false, true) => dispatch_planar!(false, false, false, true),
+        (false, false, true, false) => dispatch_planar!(false, false, true, false),
+        (false, false, true, true) => dispatch_planar!(false, false, true, true),
+        (false, true, false, false) => dispatch_planar!(false, true, false, false),
+        (false, true, false, true) => dispatch_planar!(false, true, false, true),
+        (false, true, true, false) => dispatch_planar!(false, true, true, false),
+        (false, true, true, true) => dispatch_planar!(false, true, true, true),
+        (true, false, false, false) => dispatch_planar!(true, false, false, false),
+        (true, false, false, true) => dispatch_planar!(true, false, false, true),
+        (true, false, true, false) => dispatch_planar!(true, false, true, false),
+        (true, false, true, true) => dispatch_planar!(true, false, true, true),
+        (true, true, false, false) => dispatch_planar!(true, true, false, false),
+        (true, true, false, true) => dispatch_planar!(true, true, false, true),
+        (true, true, true, false) => dispatch_planar!(true, true, true, false),
+        (true, true, true, true) => dispatch_planar!(true, true, true, true),
+    };
+
+    let in_w = planar.width();
+    let in_h = planar.height();
+    if in_w > 0
+        && in_h > 0
+        && in_w.min(in_h) < MIN_TILE_DIM
+        && plan.features.iter().any(|f| results.get(f).is_none())
+    {
+        let has_alpha = planar.plane_by_role(PlaneRole::Alpha).is_some();
+        let tf = planar
+            .color()
+            .and_then(|c| c.transfer())
+            .unwrap_or(Transfer::Unknown);
+        let use_f32 = plan.run_linear_light || matches!(tf, Transfer::Pq | Transfer::Hlg(_));
+        let recon_layout = match (use_f32, has_alpha) {
+            (true, true) => SampleLayout::RGBAF32,
+            (true, false) => SampleLayout::RGBF32,
+            (false, true) => SampleLayout::RGBA8,
+            (false, false) => SampleLayout::RGB8,
+        };
+        if let Ok(tiny_buf) =
+            reconstruct_planar_to_buf(planar, recon_layout, &row_stream::planar_recon_options())
+        {
+            let tv = tiny_buf.as_view();
+            let bpp = tv.format().layout().bytes_per_pixel();
+            let row_bytes = in_w as usize * bpp;
+            let mut packed = Vec::with_capacity(row_bytes * in_h as usize);
+            for y in 0..in_h {
+                packed.extend_from_slice(&tv.row(y)[..row_bytes]);
+            }
+            if let Some((tiled, tw, th)) =
+                mirror_tile_packed(&packed, in_w, in_h, bpp, MIN_TILE_DIM)
+                && let Ok(tiled_view) =
+                    PixelView::new(&tiled, tw, th, tw as usize * bpp, tv.format())
+                && let Ok(tiled_results) = analyze_features(tiled_view, query)
+            {
+                for f in plan.features.iter() {
+                    if results.get(f).is_none()
+                        && let Some(v) = tiled_results.get_f32(f)
+                        && v.is_finite()
+                    {
+                        results.set(f, v);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+/// Run the analyzer over any [`ImageSignalView`] (packed [`PixelView`] or
+/// multi-plane [`PlanarView`]).
+pub fn analyze_signal(
+    signal: ImageSignalView<'_>,
+    query: &feature::AnalysisQuery,
+) -> Result<feature::AnalysisResults, AnalyzeError> {
+    match signal {
+        ImageSignalView::Packed(view) => analyze_features(view, query),
+        ImageSignalView::Planar(planar) => analyze_planar(&planar, query),
+    }
+}
+
+const MIN_TILE_DIM: u32 = 128;
 const MIRROR_TILE_MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Mirror-tile a packed `bpp`-bytes-per-pixel buffer up to `>= min_dim` px in
-/// each axis using alternating horizontal/vertical flips, so the tiling is
-/// seamless — a plain repeat would inject false edges at the seams and inflate
-/// `laplacian_variance`.
-///
-/// CANONICAL SPEC — for the RGB8 path (`bpp == 3`) this is byte-identical to the
-/// reference the picker training features were extracted with
-/// (`zentrain/tools/tile_fill_tiny_features.py::mirror_tile`):
-///   - tile counts: `nx = ceil(min_dim / w)` if `w < min_dim` else 1; `ny`
-///     likewise on `h`.
-///   - tile `(i, j)` is the source flipped left-right iff `i` is odd and
-///     flipped up-down iff `j` is odd; columns are concatenated, then rows.
-///     No crop — the result is `>= min_dim` in each tiled axis.
-///
-/// Generalising over `bpp` (rather than hard-coding RGB8's 3) keeps the tiling
-/// purely geometric, so a u16 source tiles exactly like its u8 promotion.
-/// Returns `Some((tiled, tiled_w, tiled_h))` with `tiled_w = w * nx`,
-/// `tiled_h = h * ny`; `src` must be exactly `w * h * bpp` packed bytes.
-///
-/// Returns `None` — no recovery attempted, same as any other failure on this
-/// best-effort path — for a degenerate `w == 0 || h == 0 || bpp == 0` input
-/// (nothing to mirror; `div_ceil` would panic on a zero denominator) or when
-/// the projected output would exceed [`MIRROR_TILE_MAX_OUTPUT_BYTES`].
 pub(crate) fn mirror_tile_packed(
     src: &[u8],
     w: u32,
@@ -687,14 +845,12 @@ pub(crate) fn mirror_tile_packed(
     for oy in 0..oh {
         let j = oy / h;
         let ly = oy % h;
-        // flip up-down on odd tile-rows
         let sy = if j % 2 == 1 { h - 1 - ly } else { ly };
         let src_row = &src[sy * row..sy * row + row];
         let dst_row = &mut out[oy * out_row..oy * out_row + out_row];
         for i in 0..nx {
             let dst = &mut dst_row[i * row..i * row + row];
             if i % 2 == 1 {
-                // flip left-right: reverse pixel order
                 for x in 0..w {
                     let s = (w - 1 - x) * bpp;
                     dst[x * bpp..x * bpp + bpp].copy_from_slice(&src_row[s..s + bpp]);
@@ -707,27 +863,132 @@ pub(crate) fn mirror_tile_packed(
     Some((out, (w * nx) as u32, oh as u32))
 }
 
-/// Const-bool-monomorphized analyzer body. Returns the dense
-/// [`feature::RawAnalysis`] + [`feature::ImageGeometry`] — the public
-/// [`analyze_features`] entry post-converts via
-/// [`feature::RawAnalysis::into_results`] using the caller's
-/// [`feature::FeatureSet`]. Each `if PAL { … }` arm is dead code in
-/// instantiations where the axis is `false`; LLVM const-evals the
-/// predicate and DCEs the branch entirely.
-///
-/// Tier 1 is always-on: if a caller dispatches through here they
-/// almost always want at least one Tier 1 feature (variance /
-/// edge_density / colourfulness / etc.). Adding a fifth axis to skip
-/// it doubles the dispatch table for marginal benefit; defer until
-/// there's data showing real callers asking for zero T1 features.
-///
-/// Sampling budgets `pixel_budget` / `hf_max_blocks` are runtime
-/// values for the test / oracle override path. `analyze_features`
-/// always passes the canonical [`feature::DEFAULT_PIXEL_BUDGET`] /
-/// [`feature::DEFAULT_HF_MAX_BLOCKS`] constants.
-#[allow(clippy::too_many_arguments)] // monomorphization dispatcher: 4 const-bool tier gates + 5 runtime sub-knobs all live in one specialization site
+#[allow(clippy::too_many_arguments)]
+fn run_stream_tiers<const PAL: bool, const T2: bool, const T3: bool>(
+    raw: &mut feature::RawAnalysis,
+    stream: &mut RowStream<'_>,
+    width: u32,
+    height: u32,
+    pixel_budget: usize,
+    hf_max_blocks: usize,
+    palette_full_required: bool,
+    palette_wants_grayscale: bool,
+    tier1_wants_laplacian: bool,
+    tier1_full_kernel: bool,
+    tier1_wants_skin: bool,
+    run_dct: bool,
+    run_strict_gray: bool,
+    run_xyb444: bool,
+    run_xyb_bq: bool,
+    run_csl: bool,
+    run_linear_light: bool,
+) {
+    #[cfg(not(feature = "experimental"))]
+    let _ = (run_xyb444, run_xyb_bq, run_csl);
+
+    let palette_stats = if PAL {
+        if palette_full_required {
+            palette::scan_palette(stream, palette_wants_grayscale)
+        } else {
+            palette::scan_palette_quick(stream)
+        }
+    } else {
+        Default::default()
+    };
+
+    if width >= 2 && height >= 2 {
+        let t1_dispatch = tier1::Tier1Dispatch {
+            wants_laplacian: tier1_wants_laplacian,
+            wants_full_kernel: tier1_full_kernel,
+            wants_skin: tier1_wants_skin,
+        };
+        if run_linear_light {
+            tier1::extract_tier1_into_dispatch::<f32>(raw, stream, pixel_budget, t1_dispatch);
+        } else {
+            tier1::extract_tier1_into_dispatch::<u8>(raw, stream, pixel_budget, t1_dispatch);
+        }
+        if T2 && width >= 3 && height >= 3 {
+            if run_linear_light {
+                tier2_chroma::populate_tier2::<f32>(raw, stream, pixel_budget);
+            } else {
+                tier2_chroma::populate_tier2::<u8>(raw, stream, pixel_budget);
+            }
+        }
+        if T3 {
+            if run_linear_light {
+                tier3::populate_tier3::<f32>(raw, stream, hf_max_blocks, run_dct);
+            } else {
+                tier3::populate_tier3::<u8>(raw, stream, hf_max_blocks, run_dct);
+            }
+        }
+        if run_strict_gray {
+            raw.is_grayscale = grayscale::scan_strict_grayscale(stream);
+        }
+        #[cfg(feature = "experimental")]
+        {
+            if run_xyb444 {
+                raw.xyb444_color_loss = xyb_color_loss::xyb444_color_loss_from_stream(stream);
+            }
+            if run_xyb_bq {
+                raw.xyb_bquarter_chroma_loss =
+                    xyb_color_loss::xyb_bquarter_chroma_loss_from_stream(stream);
+            }
+            if run_csl {
+                raw.chroma_subsample_dct_loss =
+                    chroma_subsample_loss::chroma_subsample_dct_loss_from_stream(stream);
+            }
+        }
+        tier3::compute_derived_likelihoods::<T3, PAL>(raw);
+    }
+
+    if PAL {
+        raw.palette_log2_size = palette_stats.palette_log2_size;
+        raw.palette_fits_in_256 = palette_stats.fits_in_256;
+        if palette_full_required {
+            raw.distinct_color_bins = palette_stats.distinct;
+            raw.grayscale_score = if palette_stats.total_pixels > 0 {
+                let gray = palette_stats
+                    .total_pixels
+                    .saturating_sub(palette_stats.non_grayscale);
+                (gray as f64 / palette_stats.total_pixels as f64) as f32
+            } else {
+                0.0
+            };
+            #[cfg(feature = "experimental")]
+            {
+                let pixel_count = (width as f64) * (height as f64);
+                let denom = pixel_count.clamp(1.0, 32_768.0);
+                raw.palette_density =
+                    (raw.distinct_color_bins as f64 / denom).clamp(0.0, 1.0) as f32;
+            }
+        }
+        let _ = palette_stats;
+    }
+}
+
+#[cfg(feature = "hdr")]
+fn write_depth_stats(raw: &mut feature::RawAnalysis, depth_stats: tier_depth::DepthStats) {
+    raw.peak_luminance_nits = depth_stats.peak_nits;
+    raw.p99_luminance_nits = depth_stats.p99_nits;
+    raw.hdr_headroom_stops = depth_stats.headroom_stops;
+    raw.hdr_pixel_fraction = depth_stats.hdr_pixel_fraction;
+    raw.wide_gamut_peak = depth_stats.wide_gamut_peak;
+    raw.wide_gamut_fraction = depth_stats.wide_gamut_fraction;
+    raw.effective_bit_depth = depth_stats.effective_bit_depth;
+    raw.hdr_present = depth_stats.hdr_present;
+    raw.gamut_coverage_srgb = depth_stats.gamut_coverage_srgb;
+    raw.gamut_coverage_p3 = depth_stats.gamut_coverage_p3;
+    raw.highlight_luma_mean = depth_stats.highlight_luma_mean;
+    raw.highlight_luma_std = depth_stats.highlight_luma_std;
+    raw.highlight_chroma_mean = depth_stats.highlight_chroma_mean;
+    raw.highlight_chroma_std = depth_stats.highlight_chroma_std;
+    raw.highlight_edge_count = depth_stats.highlight_edge_count;
+    raw.highlight_orientation_ratio = depth_stats.highlight_orientation_ratio;
+}
+
+#[allow(clippy::too_many_arguments)]
 fn analyze_specialized_raw<const PAL: bool, const T2: bool, const T3: bool, const ALPHA: bool>(
-    slice: PixelSlice<'_>,
+    slice: PixelView<'_>,
     pixel_budget: usize,
     hf_max_blocks: usize,
     palette_full_required: bool,
@@ -744,13 +1005,10 @@ fn analyze_specialized_raw<const PAL: bool, const T2: bool, const T3: bool, cons
     run_linear_light: bool,
     run_clip: bool,
 ) -> Result<(feature::RawAnalysis, feature::ImageGeometry), AnalyzeError> {
-    #[cfg(not(feature = "experimental"))]
-    let _ = (run_xyb444, run_xyb_bq, run_csl);
     let width = slice.width();
-    let height = slice.rows();
+    let height = slice.height();
     let geometry = feature::ImageGeometry::new(width, height);
-    // Snapshot descriptor before `slice` is moved into RowStream.
-    let descriptor = slice.descriptor();
+    let format = slice.format().clone();
 
     let alpha_stats = if ALPHA {
         alpha::scan_alpha(&slice, pixel_budget)
@@ -758,138 +1016,42 @@ fn analyze_specialized_raw<const PAL: bool, const T2: bool, const T3: bool, cons
         Default::default()
     };
 
-    // Source-direct depth tier — no RowStream / RowConverter; reads
-    // descriptor samples and decodes through the transfer function.
-    // Behind the `hdr` cargo feature; gated off entirely when the
-    // feature is disabled (then `run_depth` is dead-code-eliminated
-    // since DEPTH_FEATURES is empty in that build).
     #[cfg(feature = "hdr")]
     let depth_stats = if run_depth {
         tier_depth::scan_depth(&slice, pixel_budget)
     } else {
         Default::default()
     };
-    // Suppress unused-var warning when hdr is off.
     let _ = run_depth;
 
-    // Build the row stream. Linear-light routes every content tier through one
-    // diffuse-white-normalized linear RGB8 stream (so SDR-in-HDR ≡ SDR for all
-    // features, in the shared passes); the default keeps the zero-copy fast
-    // paths.
     let mut stream = if run_linear_light {
         RowStream::new_normalized_linear(slice, run_clip).map_err(AnalyzeError::Convert)?
     } else {
         RowStream::new(slice).map_err(AnalyzeError::Convert)?
     };
 
-    // Palette routing: if any "full-precision" palette feature was
-    // requested (DistinctColorBins / Chao1 / PaletteDensity), run
-    // the full scan. Otherwise — when only quick-path features
-    // (PaletteFitsIn256 / PaletteLog2Size) are asked — use the
-    // early-exit scan that bails as soon as the running count
-    // exceeds 256. On photos this typically returns within ~10
-    // image rows.
-    let palette_stats = if PAL {
-        if palette_full_required {
-            palette::scan_palette(&mut stream, palette_wants_grayscale)
-        } else {
-            palette::scan_palette_quick(&mut stream)
-        }
-    } else {
-        Default::default()
-    };
-
     let mut raw = feature::RawAnalysis::default();
+    dimensions::populate_dimensions(&mut raw, width, height, &format);
 
-    // Dimension features — pure descriptor math, no per-pixel work,
-    // always populated. The `into_results` filter drops them if the
-    // caller didn't ask. Costs ~10 ns per call.
-    dimensions::populate_dimensions(&mut raw, width, height, descriptor);
-
-    if width >= 2 && height >= 2 {
-        // Tier 1 dispatch knobs — currently just `wants_laplacian`,
-        // which lets orchestrator-style callers (e.g. zenjpeg's
-        // `ADAPTIVE_FEATURES`) skip the separate Laplacian SIMD row
-        // pass when `LaplacianVariance` isn't requested.
-        // `TIER1_EXTRAS_FEATURES` is the union of all features whose
-        // accumulators add cost beyond the Tier 1 baseline; for now
-        // only LaplacianVariance gates a runtime branch, but the
-        // dispatch struct is laid out to grow more knobs (skin /
-        // edge-slope / colourfulness const-fold) without churning
-        // call sites.
-        let t1_dispatch = tier1::Tier1Dispatch {
-            wants_laplacian: tier1_wants_laplacian,
-            wants_full_kernel: tier1_full_kernel,
-            wants_skin: tier1_wants_skin,
-        };
-        // Linear-light HDR-correct path reads the row stream as unclamped f32
-        // (super-white survives), so the tier-1 kernels see the full envelope;
-        // the default SDR path stays u8 (gamma display bytes, the fast path).
-        if run_linear_light {
-            tier1::extract_tier1_into_dispatch::<f32>(
-                &mut raw,
-                &mut stream,
-                pixel_budget,
-                t1_dispatch,
-            );
-        } else {
-            tier1::extract_tier1_into_dispatch::<u8>(
-                &mut raw,
-                &mut stream,
-                pixel_budget,
-                t1_dispatch,
-            );
-        }
-        if T2 && width >= 3 && height >= 3 {
-            if run_linear_light {
-                tier2_chroma::populate_tier2::<f32>(&mut raw, &mut stream, pixel_budget);
-            } else {
-                tier2_chroma::populate_tier2::<u8>(&mut raw, &mut stream, pixel_budget);
-            }
-        }
-        // No `width/height >= 8` guard: `dct_stats` (inside `populate_tier3`)
-        // handles the too-small / zero-block case internally by emitting NaN
-        // for the percentile features (#49), so a too-small input reports
-        // those as undefined instead of leaving a stale 0.0 default that
-        // `analyze_features` then can't recover by mirror-tiling.
-        if T3 {
-            if run_linear_light {
-                tier3::populate_tier3::<f32>(&mut raw, &mut stream, hf_max_blocks, run_dct);
-            } else {
-                tier3::populate_tier3::<u8>(&mut raw, &mut stream, hf_max_blocks, run_dct);
-            }
-        }
-        // Strict-equality grayscale classifier — runtime axis. Walks
-        // every row with early exit at the first non-gray pixel. Uses
-        // the same RowStream the tier passes do; on Native RGB8
-        // sources this is zero-copy. Independent of the palette tier;
-        // costs ~6 µs on colored content (exits row 1) and a few ms
-        // on truly grayscale 4 MP images.
-        if run_strict_gray {
-            raw.is_grayscale = grayscale::scan_strict_grayscale(&mut stream);
-        }
-        // XYB color-loss features: re-walk the RowStream (random-access, same
-        // rows the tiers read — native zero-copy on RGB8). Strided sampling
-        // matches the contiguous reference exactly.
-        #[cfg(feature = "experimental")]
-        {
-            if run_xyb444 {
-                raw.xyb444_color_loss = xyb_color_loss::xyb444_color_loss_from_stream(&mut stream);
-            }
-            if run_xyb_bq {
-                raw.xyb_bquarter_chroma_loss =
-                    xyb_color_loss::xyb_bquarter_chroma_loss_from_stream(&mut stream);
-            }
-            if run_csl {
-                raw.chroma_subsample_dct_loss =
-                    chroma_subsample_loss::chroma_subsample_dct_loss_from_stream(&mut stream);
-            }
-        }
-        // Layered defense: const-bool gated. Refuses to write a
-        // likelihood whose deps weren't computed, regardless of what
-        // the dispatch axes decided.
-        tier3::compute_derived_likelihoods::<T3, PAL>(&mut raw);
-    }
+    run_stream_tiers::<PAL, T2, T3>(
+        &mut raw,
+        &mut stream,
+        width,
+        height,
+        pixel_budget,
+        hf_max_blocks,
+        palette_full_required,
+        palette_wants_grayscale,
+        tier1_wants_laplacian,
+        tier1_full_kernel,
+        tier1_wants_skin,
+        run_dct,
+        run_strict_gray,
+        run_xyb444,
+        run_xyb_bq,
+        run_csl,
+        run_linear_light,
+    );
 
     if ALPHA {
         raw.alpha_present = alpha_stats.present;
@@ -897,65 +1059,94 @@ fn analyze_specialized_raw<const PAL: bool, const T2: bool, const T3: bool, cons
         raw.alpha_bimodal_score = alpha_stats.bimodal_score;
     }
 
-    if PAL {
-        // Quick-path signals — populated by both scan paths.
-        raw.palette_log2_size = palette_stats.palette_log2_size;
-        raw.palette_fits_in_256 = palette_stats.fits_in_256;
-        // Full-path-only signals — quick-path leaves these at 0; the
-        // `into_results` filter drops them so callers who didn't ask
-        // for them get `None` instead of a misleading 0.
-        if palette_full_required {
-            raw.distinct_color_bins = palette_stats.distinct;
-            // GrayscaleScore is computed on the same full-scan walk
-            // as the distinct-bin histogram. 100 % coverage is
-            // load-bearing — the score is used downstream as a
-            // binary classifier (`>= 0.99` ⇒ encode as grayscale),
-            // and stripe-sampling at ~5 % budget would let one
-            // colour pixel slip past the gate ~95 % of the time.
-            raw.grayscale_score = if palette_stats.total_pixels > 0 {
-                let gray = palette_stats
-                    .total_pixels
-                    .saturating_sub(palette_stats.non_grayscale);
-                (gray as f64 / palette_stats.total_pixels as f64) as f32
-            } else {
-                0.0
-            };
-            // PaletteDensity is `#[deprecated]` + experimental — still
-            // computed during the deprecation window for un-migrated
-            // pickers; derived from the always-on DistinctColorBins.
-            #[cfg(feature = "experimental")]
-            {
-                let pixel_count = (width as f64) * (height as f64);
-                let denom = pixel_count.clamp(1.0, 32_768.0);
-                raw.palette_density =
-                    (raw.distinct_color_bins as f64 / denom).clamp(0.0, 1.0) as f32;
-            }
-        }
-        let _ = palette_stats; // silence unused on the all-experimental-off path
-    }
-
-    // Depth tier writeback. Fields + `tier_depth` module live behind
-    // `cfg(feature = "hdr")` (HDR / wide-gamut / depth features —
-    // off by default, opt-in for codecs that handle PQ / HLG /
-    // 10-bit / wide-gamut content).
     #[cfg(feature = "hdr")]
     if run_depth {
-        raw.peak_luminance_nits = depth_stats.peak_nits;
-        raw.p99_luminance_nits = depth_stats.p99_nits;
-        raw.hdr_headroom_stops = depth_stats.headroom_stops;
-        raw.hdr_pixel_fraction = depth_stats.hdr_pixel_fraction;
-        raw.wide_gamut_peak = depth_stats.wide_gamut_peak;
-        raw.wide_gamut_fraction = depth_stats.wide_gamut_fraction;
-        raw.effective_bit_depth = depth_stats.effective_bit_depth;
-        raw.hdr_present = depth_stats.hdr_present;
-        raw.gamut_coverage_srgb = depth_stats.gamut_coverage_srgb;
-        raw.gamut_coverage_p3 = depth_stats.gamut_coverage_p3;
-        raw.highlight_luma_mean = depth_stats.highlight_luma_mean;
-        raw.highlight_luma_std = depth_stats.highlight_luma_std;
-        raw.highlight_chroma_mean = depth_stats.highlight_chroma_mean;
-        raw.highlight_chroma_std = depth_stats.highlight_chroma_std;
-        raw.highlight_edge_count = depth_stats.highlight_edge_count;
-        raw.highlight_orientation_ratio = depth_stats.highlight_orientation_ratio;
+        write_depth_stats(&mut raw, depth_stats);
+    }
+
+    Ok((raw, geometry))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_planar_specialized_raw<
+    const PAL: bool,
+    const T2: bool,
+    const T3: bool,
+    const ALPHA: bool,
+>(
+    planar: &PlanarView<'_>,
+    pixel_budget: usize,
+    hf_max_blocks: usize,
+    palette_full_required: bool,
+    palette_wants_grayscale: bool,
+    tier1_wants_laplacian: bool,
+    tier1_full_kernel: bool,
+    tier1_wants_skin: bool,
+    run_depth: bool,
+    run_dct: bool,
+    run_strict_gray: bool,
+    run_xyb444: bool,
+    run_xyb_bq: bool,
+    run_csl: bool,
+    run_linear_light: bool,
+    run_clip: bool,
+) -> Result<(feature::RawAnalysis, feature::ImageGeometry), AnalyzeError> {
+    let width = planar.width();
+    let height = planar.height();
+    let geometry = feature::ImageGeometry::new(width, height);
+
+    let alpha_stats = if ALPHA {
+        alpha::scan_alpha_planar(planar, pixel_budget)
+    } else {
+        Default::default()
+    };
+
+    #[cfg(feature = "hdr")]
+    let depth_stats = if run_depth {
+        tier_depth::scan_depth_planar(planar, pixel_budget)
+    } else {
+        Default::default()
+    };
+    let _ = run_depth;
+
+    let mut stream = if run_linear_light {
+        RowStream::from_planar_normalized_linear(planar, run_clip).map_err(AnalyzeError::Convert)?
+    } else {
+        RowStream::from_planar(planar).map_err(AnalyzeError::Convert)?
+    };
+
+    let mut raw = feature::RawAnalysis::default();
+    dimensions::populate_dimensions_planar(&mut raw, planar);
+
+    run_stream_tiers::<PAL, T2, T3>(
+        &mut raw,
+        &mut stream,
+        width,
+        height,
+        pixel_budget,
+        hf_max_blocks,
+        palette_full_required,
+        palette_wants_grayscale,
+        tier1_wants_laplacian,
+        tier1_full_kernel,
+        tier1_wants_skin,
+        run_dct,
+        run_strict_gray,
+        run_xyb444,
+        run_xyb_bq,
+        run_csl,
+        run_linear_light,
+    );
+
+    if ALPHA {
+        raw.alpha_present = alpha_stats.present;
+        raw.alpha_used_fraction = alpha_stats.used_fraction;
+        raw.alpha_bimodal_score = alpha_stats.bimodal_score;
+    }
+
+    #[cfg(feature = "hdr")]
+    if run_depth {
+        write_depth_stats(&mut raw, depth_stats);
     }
 
     Ok((raw, geometry))
@@ -966,13 +1157,13 @@ fn analyze_specialized_raw<const PAL: bool, const T2: bool, const T3: bool, cons
 /// with caller-supplied sampling budgets, returning the dense
 /// internal record. No stable API, no public path.
 pub fn __analyze_internal(
-    slice: PixelSlice<'_>,
+    view: PixelView<'_>,
     query: &feature::InternalQuery,
 ) -> Result<feature::AnalysisResults, AnalyzeError> {
     let run_depth = query.features.intersects(feature::DEPTH_FEATURES);
-    let source_descriptor = slice.descriptor();
+    let source_format = view.format().clone();
     let (raw, geometry) = analyze_specialized_raw::<true, true, true, true>(
-        slice,
+        view,
         query.pixel_budget,
         query.hf_max_blocks,
         true, // override path always uses full palette scan
@@ -989,7 +1180,7 @@ pub fn __analyze_internal(
         false, // run_linear_light — oracle / dense extraction stays gamma
         false, // run_clip — gamma path, no clip
     )?;
-    Ok(raw.into_results(query.features, geometry, source_descriptor))
+    Ok(raw.into_results(query.features, geometry, source_format, None))
 }
 
 #[cfg(test)]
@@ -997,7 +1188,7 @@ pub fn __analyze_internal(
 /// tier so test assertions can read any field. Returns the dense
 /// record + geometry; tests wrap it in `tests::TestOutput`.
 pub(crate) fn analyze_full_raw_for_test(
-    slice: PixelSlice<'_>,
+    view: PixelView<'_>,
     full_budgets: bool,
 ) -> Result<(feature::RawAnalysis, feature::ImageGeometry), AnalyzeError> {
     let pb = if full_budgets {
@@ -1014,8 +1205,8 @@ pub(crate) fn analyze_full_raw_for_test(
     // and the depth tier when it's compiled in.
     let run_depth = cfg!(feature = "experimental");
     analyze_specialized_raw::<true, true, true, true>(
-        slice, pb, hf, true, true, true, true, true, run_depth, true, true, true, true, true,
-        false, false,
+        view, pb, hf, true, true, true, true, true, run_depth, true, true, true, true, true, false,
+        false,
     )
 }
 
@@ -1042,13 +1233,20 @@ pub fn analyze_features_rgb8(
         w * h * 3,
         "analyze_features_rgb8: RGB8 buffer size mismatch"
     );
+    if width == 0 || height == 0 {
+        let mut raw = feature::RawAnalysis::default();
+        dimensions::populate_dimensions(&mut raw, width, height, &PixelFormat::RGB8_SRGB);
+        return raw.into_results(
+            query.features(),
+            feature::ImageGeometry::new(width, height),
+            PixelFormat::RGB8_SRGB,
+            None,
+        );
+    }
     let stride = w * 3;
-    let slice = PixelSlice::new(rgb, width, height, stride, PixelDescriptor::RGB8_SRGB)
-        .expect("RGB8 PixelSlice from packed buffer");
-    // `Xyb444ColorLoss` / `XybBquarterChromaLoss` (experimental) are computed
-    // inside `analyze_features` from the tier RowStream now, so this wrapper
-    // needs no special handling — it just forwards.
-    analyze_features(slice, query).expect("analyze never fails on RGB8")
+    let view = PixelView::new(rgb, width, height, stride, &zenpixels::formats::RGB8_SRGB)
+        .expect("RGB8 PixelView from packed buffer");
+    analyze_features(view, query).expect("analyze never fails on RGB8")
 }
 
 /// Fallible parallel of [`analyze_features_rgb8`]. Returns
@@ -1099,9 +1297,9 @@ pub fn try_analyze_features_rgb8(
         )));
     }
     let stride = w * 3;
-    let slice = PixelSlice::new(rgb, width, height, stride, PixelDescriptor::RGB8_SRGB)
-        .map_err(|e| AnalyzeError::InvalidInput(format!("PixelSlice::new failed: {e:?}")))?;
-    analyze_features(slice, query)
+    let view = PixelView::new(rgb, width, height, stride, &zenpixels::formats::RGB8_SRGB)
+        .map_err(|e| AnalyzeError::InvalidInput(format!("PixelView::new failed: {e:?}")))?;
+    analyze_features(view, query)
 }
 
 // ============================================================================
@@ -1245,58 +1443,111 @@ pub fn resolve_feature_ids<S: AsRef<str>>(names: &[S]) -> Option<Vec<u16>> {
 /// zenanalyze's typed feature/query/result API.
 ///
 /// Feed `out[..ids.len()]` straight to `zenpredict::Predictor::predict`.
-pub fn feature_vector(slice: PixelSlice<'_>, ids: &[u16], out: &mut [f32]) -> bool {
-    if out.len() < ids.len() {
-        return false;
-    }
-    // Minimal FeatureSet covering the requested ids — gates the passes.
+fn build_query_for_ids(ids: &[u16]) -> feature::AnalysisQuery {
     let mut fs = feature::FeatureSet::new();
     for &id in ids {
         if let Some(f) = feature::AnalysisFeature::from_u16(id) {
             fs = fs.with(f);
         }
     }
-    let query = feature::AnalysisQuery::new(fs);
-    let Ok(results) = analyze_features(slice, &query) else {
-        return false;
-    };
+    feature::AnalysisQuery::new(fs)
+}
+
+fn write_results_for_ids(results: &feature::AnalysisResults, ids: &[u16], out: &mut [f32]) {
     for (i, &id) in ids.iter().enumerate() {
         out[i] = feature::AnalysisFeature::from_u16(id)
             .and_then(|f| results.get_f32(f))
             .unwrap_or(f32::NAN);
     }
+}
+
+fn write_results_all(results: &feature::AnalysisResults, out: &mut [f32]) {
+    for (i, f) in feature::FeatureSet::SUPPORTED.iter().enumerate() {
+        out[i] = results.get_f32(f).unwrap_or(f32::NAN);
+    }
+}
+
+pub fn feature_vector(view: PixelView<'_>, ids: &[u16], out: &mut [f32]) -> bool {
+    if out.len() < ids.len() {
+        return false;
+    }
+    let query = build_query_for_ids(ids);
+    let Ok(results) = analyze_features(view, &query) else {
+        return false;
+    };
+    write_results_for_ids(&results, ids, out);
     true
 }
 
 /// Extract the **full canonical** feature vector (every supported feature, in
-/// [`feature_ids`] order) from any [`PixelSlice`]. `out.len()` must be `>=`
+/// [`feature_ids`] order) from any [`PixelView`]. `out.len()` must be `>=`
 /// [`feature_count`]. Same bit-depth generality and return-value contract as
 /// [`feature_vector`].
-pub fn feature_vector_all(slice: PixelSlice<'_>, out: &mut [f32]) -> bool {
+pub fn feature_vector_all(view: PixelView<'_>, out: &mut [f32]) -> bool {
     if out.len() < feature_count() {
         return false;
     }
     let query = feature::AnalysisQuery::new(feature::FeatureSet::SUPPORTED);
-    let Ok(results) = analyze_features(slice, &query) else {
+    let Ok(results) = analyze_features(view, &query) else {
         return false;
     };
-    for (i, f) in feature::FeatureSet::SUPPORTED.iter().enumerate() {
-        out[i] = results.get_f32(f).unwrap_or(f32::NAN);
-    }
+    write_results_all(&results, out);
     true
 }
 
-/// Packed 8-bit descriptor for a channel count: 1 = gray, 3 = RGB, 4 = RGBA.
-fn descriptor_for_channels(channels: u8) -> Option<PixelDescriptor> {
+/// Extract a model-aligned feature vector from a [`PlanarView`] into `out`.
+pub fn feature_vector_planar(planar: &PlanarView<'_>, ids: &[u16], out: &mut [f32]) -> bool {
+    if out.len() < ids.len() {
+        return false;
+    }
+    let query = build_query_for_ids(ids);
+    let Ok(results) = analyze_planar(planar, &query) else {
+        return false;
+    };
+    write_results_for_ids(&results, ids, out);
+    true
+}
+
+/// Extract the **full canonical** feature vector from a [`PlanarView`].
+pub fn feature_vector_planar_all(planar: &PlanarView<'_>, out: &mut [f32]) -> bool {
+    if out.len() < feature_count() {
+        return false;
+    }
+    let query = feature::AnalysisQuery::new(feature::FeatureSet::SUPPORTED);
+    let Ok(results) = analyze_planar(planar, &query) else {
+        return false;
+    };
+    write_results_all(&results, out);
+    true
+}
+
+/// Extract a model-aligned feature vector from an [`ImageSignalView`] into `out`.
+pub fn feature_vector_signal(signal: ImageSignalView<'_>, ids: &[u16], out: &mut [f32]) -> bool {
+    match signal {
+        ImageSignalView::Packed(view) => feature_vector(view, ids, out),
+        ImageSignalView::Planar(planar) => feature_vector_planar(&planar, ids, out),
+    }
+}
+
+/// Extract the **full canonical** feature vector from an [`ImageSignalView`].
+pub fn feature_vector_signal_all(signal: ImageSignalView<'_>, out: &mut [f32]) -> bool {
+    match signal {
+        ImageSignalView::Packed(view) => feature_vector_all(view, out),
+        ImageSignalView::Planar(planar) => feature_vector_planar_all(&planar, out),
+    }
+}
+
+/// Packed 8-bit format for a channel count: 1 = gray, 3 = RGB, 4 = RGBA.
+fn format_for_channels(channels: u8) -> Option<&'static PixelFormat> {
     match channels {
-        1 => Some(PixelDescriptor::GRAY8_SRGB),
-        3 => Some(PixelDescriptor::RGB8_SRGB),
-        4 => Some(PixelDescriptor::RGBA8_SRGB),
+        1 => Some(&zenpixels::formats::GRAY8_SRGB),
+        3 => Some(&zenpixels::formats::RGB8_SRGB),
+        4 => Some(&zenpixels::formats::RGBA8_SRGB),
         _ => None,
     }
 }
 
-/// Build a `PixelSlice` over packed 8-bit `bytes`. `row_stride == 0` ⇒ tightly
+/// Build a `PixelView` over packed 8-bit `bytes`. `row_stride == 0` ⇒ tightly
 /// packed (`width * channels`); a non-zero stride must be pixel-aligned.
 fn packed8_slice(
     bytes: &[u8],
@@ -1304,14 +1555,17 @@ fn packed8_slice(
     height: u32,
     row_stride: usize,
     channels: u8,
-) -> Option<PixelSlice<'_>> {
-    let desc = descriptor_for_channels(channels)?;
+) -> Option<PixelView<'_>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let fmt = format_for_channels(channels)?;
     let stride = if row_stride == 0 {
-        width as usize * channels as usize
+        (width as usize).checked_mul(channels as usize)?
     } else {
         row_stride
     };
-    PixelSlice::new(bytes, width, height, stride, desc).ok()
+    PixelView::new(bytes, width, height, stride, fmt).ok()
 }
 
 /// Raw-bytes convenience for [`feature_vector`] on packed 8-bit pixels.
@@ -1397,7 +1651,7 @@ mod feature_vector_tests {
         assert_eq!(feature_name(ids[1]), Some("variance"));
 
         let buf = rgb8_image(96, 64);
-        let slice = PixelSlice::new(&buf, 96, 64, 96 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+        let slice = PixelView::new(&buf, 96, 64, 96 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
         let mut feats = [0.0f32; 3];
         assert!(feature_vector(slice, &ids, &mut feats)); // PixelSlice in, &[f32] out
 
@@ -1558,7 +1812,7 @@ mod feature_vector_tests {
         let (w, h) = (72u32, 56u32);
         let img = rgb8_image(w, h);
         let slice =
-            PixelSlice::new(&img, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+            PixelView::new(&img, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap();
         let mut a = vec![0.0f32; feature_count()];
         let mut b = vec![0.0f32; feature_count()];
         assert!(feature_vector_all(slice, &mut a));
@@ -1582,16 +1836,22 @@ mod feature_vector_tests {
         let img8 = rgb8_image(w, h);
         let u16s: Vec<u16> = img8.iter().map(|&c| ((c as u16) << 8) | c as u16).collect();
         let bytes16: Vec<u8> = u16s.iter().flat_map(|&v| v.to_ne_bytes()).collect();
-        let s16 = PixelSlice::new(
+        let s16 = PixelView::new(
             &bytes16,
             w,
             h,
             (w * 6) as usize,
-            PixelDescriptor::RGB16_SRGB,
+            &zenpixels::formats::RGB16_SRGB,
         )
         .unwrap();
-        let s8 =
-            PixelSlice::new(&img8, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+        let s8 = PixelView::new(
+            &img8,
+            w,
+            h,
+            (w * 3) as usize,
+            &zenpixels::formats::RGB8_SRGB,
+        )
+        .unwrap();
 
         // SDR *content* features only. Exclude the depth tier (needs the `hdr`
         // feature) and `BitmapBytes` (source byte count — legitimately 2× for a
@@ -1630,7 +1890,6 @@ mod feature_vector_tests {
     fn sdr_in_hdr_envelope_matches_sdr_normal() {
         use feature::{AnalysisFeature as AF, AnalysisQuery, FeatureSet};
         use linear_srgb::default::{linear_to_pq, srgb_to_linear};
-        use zenpixels::TransferFunction;
 
         let (w, h) = (96u32, 64u32);
         let sdr = rgb8_image(w, h);
@@ -1648,10 +1907,21 @@ mod feature_vector_tests {
             .collect();
         let pq_bytes: Vec<u8> = pq16.iter().flat_map(|&v| v.to_ne_bytes()).collect();
 
-        let mk_sdr =
-            || PixelSlice::new(&sdr, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
-        let hdr_desc = PixelDescriptor::RGB16.with_transfer(TransferFunction::Pq);
-        let mk_hdr = || PixelSlice::new(&pq_bytes, w, h, (w * 6) as usize, hdr_desc).unwrap();
+        let mk_sdr = || {
+            PixelView::new(&sdr, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap()
+        };
+        let hdr_desc = PixelFormat::new(
+            SampleLayout::RGB16,
+            ColorSpace::Rgb {
+                primaries: Primaries::Bt709,
+                transfer: Transfer::Pq,
+                range: SignalRange::Full,
+                alpha: AlphaMode::None,
+                diffuse_white: None,
+            },
+        )
+        .unwrap();
+        let mk_hdr = || PixelView::new(&pq_bytes, w, h, (w * 6) as usize, &hdr_desc).unwrap();
         let var = |slice, ll: bool| {
             let q = AnalysisQuery::new(FeatureSet::just(AF::Variance));
             let q = if ll { q.with_linear_light(true) } else { q };
@@ -1673,6 +1943,317 @@ mod feature_vector_tests {
         assert!(
             gh < 0.2 * gs,
             "gamma path should crush the PQ envelope: hdr {gh} vs sdr {gs}"
+        );
+    }
+
+    /// Verify **0-bit row & feature equality** between banded `analyze_planar`
+    /// and full-frame `reconstruct_to_buf` -> `analyze_features` across I420,
+    /// I422, I444, Y400, YUVA420, 8-bit & 10-bit LSB, odd dimensions, non-zero
+    /// `crop_origin`, narrow & full range, and `ChromaSiting` modes.
+    #[test]
+    fn planar_banded_streaming_has_zero_bit_parity_with_full_frame_reconstruct() {
+        use feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
+        use zenpixels::{
+            BitPacking, ChromaSiting, MatrixCoefficients, PixelRect, PlanarBuf, PlaneBuf,
+            PlaneFormat, SampleType,
+        };
+
+        fn check_planar_parity(label: &str, planar: &PlanarView<'_>, dst_layout: SampleLayout) {
+            let opts = row_stream::planar_recon_options();
+            let full_buf = reconstruct_planar_to_buf(planar, dst_layout, &opts)
+                .unwrap_or_else(|e| panic!("{label}: full reconstruct failed: {e:?}"));
+            let full_view = full_buf.as_view();
+
+            let mut ps = RowStream::from_planar(planar)
+                .unwrap_or_else(|e| panic!("{label}: RowStream::from_planar failed: {e}"));
+            let mut fs = RowStream::new(full_view.clone())
+                .unwrap_or_else(|e| panic!("{label}: RowStream::new failed: {e}"));
+            let row_len = planar.width() as usize * 3;
+            let mut prow = vec![0u8; row_len];
+            let mut frow = vec![0u8; row_len];
+            for y in 0..planar.height() {
+                ps.fetch_into(y, &mut prow);
+                fs.fetch_into(y, &mut frow);
+                assert_eq!(
+                    prow,
+                    frow,
+                    "{label}: 1-bit row disagreement at y={y} (height={})",
+                    planar.height()
+                );
+            }
+
+            let mut content_set = FeatureSet::new();
+            for f in FeatureSet::SUPPORTED.iter() {
+                if !matches!(
+                    f,
+                    AnalysisFeature::BitmapBytes | AnalysisFeature::ChannelCount
+                ) && !feature::DEPTH_FEATURES.contains(f)
+                {
+                    content_set = content_set.with(f);
+                }
+            }
+            let q = AnalysisQuery::new(content_set);
+            let r_planar = analyze_planar(planar, &q)
+                .unwrap_or_else(|e| panic!("{label}: analyze_planar failed: {e:?}"));
+            let r_full = analyze_features(full_view, &q)
+                .unwrap_or_else(|e| panic!("{label}: analyze_features failed: {e:?}"));
+            assert!(r_planar.source_planar_layout().is_some());
+            assert!(r_full.source_planar_layout().is_none());
+
+            for f in content_set.iter() {
+                let a = r_planar.get_f32(f);
+                let b = r_full.get_f32(f);
+                match (a, b) {
+                    (Some(va), Some(vb)) => assert_eq!(
+                        va.to_bits(),
+                        vb.to_bits(),
+                        "{label}: feature {} drifted: planar={va} ({:#x}) vs full={vb} ({:#x})",
+                        f.name(),
+                        va.to_bits(),
+                        vb.to_bits()
+                    ),
+                    (None, None) => {}
+                    _ => panic!(
+                        "{label}: feature {} presence mismatch: planar={a:?} full={b:?}",
+                        f.name()
+                    ),
+                }
+            }
+
+            let ids =
+                resolve_feature_ids(&["variance", "edge_density", "chroma_complexity"]).unwrap();
+            let mut vp = vec![0.0f32; ids.len()];
+            let mut vs = vec![0.0f32; ids.len()];
+            assert!(feature_vector_planar(planar, &ids, &mut vp));
+            assert!(feature_vector_signal(
+                ImageSignalView::Planar(planar.clone()),
+                &ids,
+                &mut vs
+            ));
+            for i in 0..ids.len() {
+                assert_eq!(
+                    vp[i].to_bits(),
+                    vs[i].to_bits(),
+                    "{label}: signal mismatch at {i}"
+                );
+            }
+        }
+
+        let build_yuv8 = |w: u32,
+                          h: u32,
+                          hx: u8,
+                          vy: u8,
+                          with_alpha: bool,
+                          range: SignalRange,
+                          siting: ChromaSiting| {
+            let cw = w.div_ceil(u32::from(hx));
+            let ch = h.div_ceil(u32::from(vy));
+            let mut y = Vec::with_capacity((w * h) as usize);
+            for yy in 0..h {
+                for xx in 0..w {
+                    y.push(
+                        ((xx.wrapping_mul(7).wrapping_add(yy.wrapping_mul(13)) ^ (xx >> 1)) % 210
+                            + 20) as u8,
+                    );
+                }
+            }
+            let mut cb = Vec::with_capacity((cw * ch) as usize);
+            let mut cr = Vec::with_capacity((cw * ch) as usize);
+            for yy in 0..ch {
+                for xx in 0..cw {
+                    cb.push(
+                        ((xx.wrapping_mul(17).wrapping_add(yy.wrapping_mul(29)) % 180) + 40) as u8,
+                    );
+                    cr.push(
+                        ((xx.wrapping_mul(23).wrapping_add(yy.wrapping_mul(11)) % 180) + 40) as u8,
+                    );
+                }
+            }
+            let mut planes = vec![
+                PlaneBuf::from_samples(y, w, h, PlaneFormat::new(PlaneRole::Y, SampleType::U8))
+                    .unwrap(),
+                PlaneBuf::from_samples(
+                    cb,
+                    cw,
+                    ch,
+                    PlaneFormat::new(PlaneRole::Cb, SampleType::U8).with_subsampling(hx, vy),
+                )
+                .unwrap(),
+                PlaneBuf::from_samples(
+                    cr,
+                    cw,
+                    ch,
+                    PlaneFormat::new(PlaneRole::Cr, SampleType::U8).with_subsampling(hx, vy),
+                )
+                .unwrap(),
+            ];
+            if with_alpha {
+                let a: Vec<u8> = (0..w * h)
+                    .map(|i| if i % 3 == 0 { 0 } else { 255 })
+                    .collect();
+                planes.push(
+                    PlaneBuf::from_samples(
+                        a,
+                        w,
+                        h,
+                        PlaneFormat::new(PlaneRole::Alpha, SampleType::U8),
+                    )
+                    .unwrap(),
+                );
+            }
+            let mut buf = PlanarBuf::new(w, h, planes)
+                .unwrap()
+                .with_color(ColorSpace::SRGB)
+                .with_matrix_coefficients(MatrixCoefficients::BT709)
+                .with_range_override(range)
+                .with_chroma_siting(siting);
+            if with_alpha {
+                buf = buf.with_alpha_override(AlphaMode::Straight);
+            }
+            buf
+        };
+
+        for siting in [
+            ChromaSiting::Left,
+            ChromaSiting::Center,
+            ChromaSiting::TopLeft,
+            ChromaSiting::Top,
+            ChromaSiting::BottomLeft,
+            ChromaSiting::Bottom,
+            ChromaSiting::Unknown,
+        ] {
+            for range in [SignalRange::Full, SignalRange::Narrow] {
+                let p = build_yuv8(136, 132, 2, 2, false, range, siting);
+                check_planar_parity(
+                    &format!("I420_8bit_{siting:?}_{range:?}"),
+                    &p.as_view(),
+                    SampleLayout::RGB8,
+                );
+            }
+        }
+
+        let p422 = build_yuv8(
+            140,
+            130,
+            2,
+            1,
+            false,
+            SignalRange::Narrow,
+            ChromaSiting::Left,
+        );
+        check_planar_parity("I422_8bit", &p422.as_view(), SampleLayout::RGB8);
+
+        let p444 = build_yuv8(
+            130,
+            130,
+            1,
+            1,
+            false,
+            SignalRange::Full,
+            ChromaSiting::Center,
+        );
+        check_planar_parity("I444_8bit", &p444.as_view(), SampleLayout::RGB8);
+
+        let pyuva = build_yuv8(
+            136,
+            132,
+            2,
+            2,
+            true,
+            SignalRange::Narrow,
+            ChromaSiting::Left,
+        );
+        check_planar_parity("YUVA420_8bit", &pyuva.as_view(), SampleLayout::RGBA8);
+
+        let p_big = build_yuv8(
+            150,
+            150,
+            2,
+            2,
+            false,
+            SignalRange::Narrow,
+            ChromaSiting::Center,
+        );
+        let cropped = p_big
+            .as_view()
+            .crop(PixelRect::new(3, 5, 137, 131))
+            .unwrap();
+        check_planar_parity("I420_odd_crop_origin_3_5", &cropped, SampleLayout::RGB8);
+
+        let (mw, mh) = (133u32, 131u32);
+        let my: Vec<u8> = (0..mw * mh).map(|i| ((i * 37) % 251) as u8).collect();
+        let py400 = PlanarBuf::new(
+            mw,
+            mh,
+            vec![
+                PlaneBuf::from_samples(my, mw, mh, PlaneFormat::new(PlaneRole::Y, SampleType::U8))
+                    .unwrap(),
+            ],
+        )
+        .unwrap()
+        .with_color(ColorSpace::GRAY_SRGB)
+        .with_range_override(SignalRange::Full);
+        check_planar_parity("Y400_8bit", &py400.as_view(), SampleLayout::RGB8);
+
+        let (w10, h10) = (135u32, 133u32);
+        let (cw10, ch10) = (w10.div_ceil(2), h10.div_ceil(2));
+        let p10 = BitPacking::lsb(10).unwrap();
+        let y10: Vec<u16> = (0..w10 * h10)
+            .map(|i| (64 + (i * 29) % 876) as u16)
+            .collect();
+        let cb10: Vec<u16> = (0..cw10 * ch10)
+            .map(|i| (128 + (i * 19) % 768) as u16)
+            .collect();
+        let cr10: Vec<u16> = (0..cw10 * ch10)
+            .map(|i| (128 + (i * 43) % 768) as u16)
+            .collect();
+        let p10_buf = PlanarBuf::new(
+            w10,
+            h10,
+            vec![
+                PlaneBuf::from_samples(
+                    y10,
+                    w10,
+                    h10,
+                    PlaneFormat::new(PlaneRole::Y, SampleType::U16)
+                        .try_with_packing(p10)
+                        .unwrap(),
+                )
+                .unwrap(),
+                PlaneBuf::from_samples(
+                    cb10,
+                    cw10,
+                    ch10,
+                    PlaneFormat::new(PlaneRole::Cb, SampleType::U16)
+                        .try_with_packing(p10)
+                        .unwrap()
+                        .with_subsampling_420(),
+                )
+                .unwrap(),
+                PlaneBuf::from_samples(
+                    cr10,
+                    cw10,
+                    ch10,
+                    PlaneFormat::new(PlaneRole::Cr, SampleType::U16)
+                        .try_with_packing(p10)
+                        .unwrap()
+                        .with_subsampling_420(),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap()
+        .with_color(ColorSpace::SRGB)
+        .with_matrix_coefficients(MatrixCoefficients::BT709)
+        .with_range_override(SignalRange::Narrow)
+        .with_chroma_siting(ChromaSiting::TopLeft);
+        check_planar_parity("I420_10bit_lsb_odd", &p10_buf.as_view(), SampleLayout::RGB8);
+
+        let p_tiny = build_yuv8(32, 32, 2, 2, false, SignalRange::Full, ChromaSiting::Center);
+        check_planar_parity(
+            "I420_tiny_32x32_mirror_tile",
+            &p_tiny.as_view(),
+            SampleLayout::RGB8,
         );
     }
 }

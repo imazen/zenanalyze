@@ -25,14 +25,12 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use image::{ImageReader, imageops::FilterType};
 use linear_srgb::default::{linear_to_pq, srgb_to_linear};
 use zenanalyze::feature::{AnalysisQuery, AnalysisResults, FeatureSet};
 use zenanalyze::{analyze_features, analyze_features_rgb8};
-use zenpixels::hdr::DiffuseWhite;
-use zenpixels::{ColorContext, ColorPrimaries, PixelDescriptor, PixelSlice, TransferFunction};
+use zenpixels::{DiffuseWhite, PixelFormat, PixelView, Primaries, Transfer};
 
 const DIFFUSE_WHITE_NITS: f32 = 203.0;
 const HEADROOMS: &[f32] = &[1.0, 2.0, 4.0, 8.0];
@@ -207,8 +205,10 @@ fn process(
     );
 
     // Wide-gamut — same values, Bt2020 primaries, gamma.
-    let wg = PixelDescriptor::RGB8_SRGB.with_primaries(ColorPrimaries::Bt2020);
-    if let Ok(slice) = PixelSlice::new(&rgb, w, h, (w * 3) as usize, wg)
+    let wg = PixelFormat::RGB8_SRGB
+        .with_primaries(Primaries::Bt2020)
+        .unwrap();
+    if let Ok(slice) = PixelView::new(&rgb, w, h, (w * 3) as usize, &wg)
         && let Ok(r) = analyze_features(slice, gamma_q)
     {
         emit(
@@ -224,17 +224,15 @@ fn process(
 
     // HDR ladder — highlights boosted, PQ, sRGB primaries, linear-light.
     let thresh = highlight_threshold(&rgb, args.highlight_pct);
-    let hdr = PixelDescriptor::RGB16
-        .with_transfer(TransferFunction::Pq)
-        .with_primaries(ColorPrimaries::Bt709);
+    let hdr = PixelFormat::RGB16_SRGB
+        .with_transfer(Transfer::Pq)
+        .unwrap()
+        .with_primaries(Primaries::Bt709)
+        .unwrap()
+        .with_diffuse_white(DiffuseWhite::new_or_panic(DIFFUSE_WHITE_NITS));
     for &hr in HEADROOMS {
         let pq = synth_pq(&rgb, thresh, hr);
-        let mk_slice = || {
-            let ctx = Arc::new(
-                ColorContext::default().with_diffuse_white(DiffuseWhite::new(DIFFUSE_WHITE_NITS)),
-            );
-            PixelSlice::new(&pq, w, h, (w * 6) as usize, hdr).map(|s| s.with_color_context(ctx))
-        };
+        let mk_slice = || PixelView::new(&pq, w, h, (w * 6) as usize, &hdr);
         // (1) extend — linear-light, super-white survives.
         if let Ok(slice) = mk_slice()
             && let Ok(r) = analyze_features(slice, linear_q)

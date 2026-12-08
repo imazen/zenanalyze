@@ -42,7 +42,7 @@ use std::path::PathBuf;
 
 use zenanalyze::analyze_features;
 use zenanalyze::feature::{AnalysisQuery, FeatureSet, FeatureValue};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::{PixelFormat, PixelView};
 
 #[path = "common/mod.rs"]
 mod common;
@@ -56,7 +56,7 @@ struct Fixture {
     buf: Vec<u8>,
     w: u32,
     h: u32,
-    desc: PixelDescriptor,
+    desc: PixelFormat,
 }
 
 impl Fixture {
@@ -66,7 +66,7 @@ impl Fixture {
             buf,
             w,
             h,
-            desc: PixelDescriptor::RGB8_SRGB,
+            desc: PixelFormat::RGB8_SRGB,
         }
     }
 }
@@ -91,7 +91,7 @@ fn synth_rgba8(w: u32, h: u32) -> Fixture {
         buf,
         w,
         h,
-        desc: PixelDescriptor::RGBA8_SRGB,
+        desc: PixelFormat::RGBA8_SRGB,
     }
 }
 
@@ -171,8 +171,8 @@ fn extract_all(fixtures: &[Fixture]) -> BTreeMap<String, String> {
     let supported = FeatureSet::SUPPORTED;
     let mut rows = BTreeMap::new();
     for fx in fixtures {
-        let stride = fx.w as usize * fx.desc.bytes_per_pixel();
-        let slice = PixelSlice::new(&fx.buf, fx.w, fx.h, stride, fx.desc)
+        let stride = fx.w as usize * fx.desc.layout().bytes_per_pixel();
+        let slice = PixelView::new(&fx.buf, fx.w, fx.h, stride, &fx.desc)
             .unwrap_or_else(|e| panic!("{}: {e:?}", fx.name));
         for linear in [false, true] {
             let q = AnalysisQuery::new(supported).with_linear_light(linear);

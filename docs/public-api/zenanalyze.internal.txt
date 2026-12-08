@@ -30,7 +30,7 @@ pub const __bench_sets::TIER1_EXTRAS: feature::FeatureSet
 pub const __bench_sets::TIER1_FULL: feature::FeatureSet
 pub const __bench_sets::TIER2: feature::FeatureSet
 pub const __bench_sets::TIER3: feature::FeatureSet
-pub fn __analyze_internal(zenpixels::buffer::PixelSlice<'_>, &feature::InternalQuery) -> core::result::Result<feature::AnalysisResults, AnalyzeError>
+pub fn __analyze_internal(zenpixels::pixel::view::PixelView<'_>, &feature::InternalQuery) -> core::result::Result<feature::AnalysisResults, AnalyzeError>
 pub fn feature::AnalysisQuery::__internal_with_overrides(feature::FeatureSet, usize, usize) -> feature::InternalQuery
 pub fn feature::FeatureSet::assert_fields_are_eq(&self)
 pub fn feature::MissingFeatures::assert_fields_are_eq(&self)

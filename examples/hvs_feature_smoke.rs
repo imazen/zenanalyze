@@ -17,7 +17,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zenanalyze::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 
 fn quantile_sorted(arr: &[f32], q: f32) -> f32 {
     if arr.is_empty() {
@@ -116,7 +116,7 @@ fn main() {
         let (w, h) = (rgb.width(), rgb.height());
         let bytes = rgb.into_raw();
         let stride = (w as usize) * 3;
-        let slice = PixelSlice::new(&bytes, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+        let slice = PixelView::new(&bytes, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
         let t0 = Instant::now();
         let r = match zenanalyze::analyze_features(slice, &query) {
             Ok(v) => v,

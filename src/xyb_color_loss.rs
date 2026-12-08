@@ -102,12 +102,12 @@ pub(crate) fn xyb444_color_loss_rgb8(rgb: &[u8], w: usize, h: usize) -> f32 {
     if w == 0 || h == 0 {
         return 0.0;
     }
-    let slice = zenpixels::PixelSlice::new(
+    let slice = zenpixels::PixelView::new(
         rgb,
         w as u32,
         h as u32,
         w * 3,
-        zenpixels::PixelDescriptor::RGB8_SRGB,
+        &zenpixels::formats::RGB8_SRGB,
     )
     .unwrap();
     xyb444_color_loss_from_stream(&mut RowStream::new(slice).unwrap())
@@ -208,12 +208,12 @@ pub(crate) fn xyb_bquarter_chroma_loss_rgb8(rgb: &[u8], w: usize, h: usize) -> f
     if w < 2 || h < 2 {
         return 0.0;
     }
-    let slice = zenpixels::PixelSlice::new(
+    let slice = zenpixels::PixelView::new(
         rgb,
         w as u32,
         h as u32,
         w * 3,
-        zenpixels::PixelDescriptor::RGB8_SRGB,
+        &zenpixels::formats::RGB8_SRGB,
     )
     .unwrap();
     xyb_bquarter_chroma_loss_from_stream(&mut RowStream::new(slice).unwrap())
@@ -568,12 +568,12 @@ mod tests {
                 .with(AnalysisFeature::Xyb444ColorLoss)
                 .with(AnalysisFeature::XybBquarterChromaLoss),
         );
-        let rgb_slice = zenpixels::PixelSlice::new(
+        let rgb_slice = zenpixels::PixelView::new(
             &rgb,
             w as u32,
             h as u32,
             w * 3,
-            zenpixels::PixelDescriptor::RGB8_SRGB,
+            &zenpixels::formats::RGB8_SRGB,
         )
         .unwrap();
         let res = crate::analyze_features(rgb_slice, &q).unwrap();
@@ -585,12 +585,12 @@ mod tests {
             "xyb_bquarter (generic) should fire: {vbq}"
         );
         // Non-RGB8 input must also produce the features (RowConverter path).
-        let rgba_slice = zenpixels::PixelSlice::new(
+        let rgba_slice = zenpixels::PixelView::new(
             &rgba,
             w as u32,
             h as u32,
             w * 4,
-            zenpixels::PixelDescriptor::RGBA8_SRGB,
+            &zenpixels::formats::RGBA8_SRGB,
         )
         .unwrap();
         let res_rgba = crate::analyze_features(rgba_slice, &q).unwrap();

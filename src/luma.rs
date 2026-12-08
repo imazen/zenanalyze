@@ -2,16 +2,16 @@
 //!
 //! The standard tiers (Tier 1 / Tier 2 / Tier 3) compute luma /
 //! chroma stats on display-space u8 RGB bytes. For sRGB-primary
-//! content that's a well-defined operation: pick a fixed
+//! content that is a well-defined operation: pick a fixed
 //! `(KR, KG, KB)` triplet, accumulate. For wide-gamut u8 inputs
-//! (Display P3 / Rec.2020 / AdobeRGB) the *bytes* are still
-//! display-space u8, but the green primary in particular sits at a
-//! different chromaticity — so the weights `(0.299, 0.587, 0.114)`
+//! (Display P3 / Rec.2020 / AdobeRGB / DCI-P3 / custom primaries) the
+//! *bytes* are still display-space u8, but the primaries sit at
+//! different chromaticities — so the weights `(0.299, 0.587, 0.114)`
 //! that turn sRGB-primary RGB into BT.601 luma are wrong.
 //!
 //! This module returns the right `(KR, KG, KB)` triplet for each
-//! `ColorPrimaries`, derived from each primary set's RGB→XYZ matrix
-//! (Y row, normalised so KR + KG + KB ≈ 1.0).
+//! [`Primaries`] or [`CustomPrimaries`], derived from each primary
+//! set's RGB→XYZ matrix (Y row, normalised so KR + KG + KB ≈ 1.0).
 //!
 //! ## Why sRGB / BT.709 keeps BT.601 weights
 //!
@@ -22,13 +22,10 @@
 //! historical accident — `coefficient` and the trees it ships used
 //! `(0.299, 0.587, 0.114)` against sRGB content from day one). To
 //! preserve those trained thresholds, we keep BT.601 weights for the
-//! sRGB / BT.709 path. Wide-gamut sources are new territory and get
-//! the mathematically-correct weights for their primaries.
-//!
-//! See `CLAUDE.md` for the no-0.2.x stability contract — this is a
-//! one-time, additive numeric drift on wide-gamut inputs only.
+//! sRGB / BT.709 path. Wide-gamut and extended primary sets get
+//! mathematically-correct weights for their primaries.
 
-use zenpixels::ColorPrimaries;
+use zenpixels::{ColorSpace, CustomPrimaries, Primaries};
 
 /// `(KR, KG, KB)` luma weight triplet, plus precomputed 8-bit fixed-
 /// point versions for the integer luma paths (Tier 3 histogram +
@@ -75,30 +72,133 @@ impl LumaWeights {
         self.kr == 0.299 && self.kg == 0.587 && self.kb == 0.114
     }
 
-    /// Pick weights for a source's declared [`ColorPrimaries`].
+    /// Pick weights for a source's declared [`Primaries`].
     ///
     /// - `Bt709` (sRGB / BT.709): BT.601 weights — preserves the
     ///   trained-threshold baseline.
-    /// - `Bt2020`: BT.2020 luma weights from Rec. ITU-R BT.2020.
-    /// - `DisplayP3`, `AdobeRgb`: derived from each primary set's
-    ///   RGB→XYZ Y row.
-    /// - Anything else (`Unknown`, future variants): falls back to
-    ///   BT.601, matching the historical default.
-    pub fn for_primaries(p: ColorPrimaries) -> Self {
+    /// - `Bt2020`, `DisplayP3`, `AdobeRgb`: exact historical constants.
+    /// - Extended standard primaries (`DciP3`, `Bt601`, `Bt470Bg`,
+    ///   `Bt470M`, `Smpte240M`, `Ebu3213`, `GenericFilm`, `Xyz`):
+    ///   derived from each primary set's CIE 1931 RGB→XYZ Y row.
+    /// - `Unknown` or future variants: falls back to BT.601.
+    pub fn for_primaries(p: Primaries) -> Self {
         match p {
-            ColorPrimaries::Bt709 => bt601(),
-            ColorPrimaries::Bt2020 => bt2020(),
-            ColorPrimaries::DisplayP3 => display_p3(),
-            ColorPrimaries::AdobeRgb => adobe_rgb(),
-            _ => bt601(),
+            Primaries::Bt709 | Primaries::Unknown => bt601(),
+            Primaries::Bt2020 => bt2020(),
+            Primaries::DisplayP3 => display_p3(),
+            Primaries::AdobeRgb => adobe_rgb(),
+            Primaries::Xyz => LumaWeights {
+                kr: 0.0,
+                kg: 1.0,
+                kb: 0.0,
+                qr: 0,
+                qg: LUMA_SUM_220,
+                qb: 0,
+            },
+            other => other
+                .to_custom()
+                .map(|cp| Self::for_custom_primaries(&cp))
+                .unwrap_or_else(bt601),
         }
     }
+
+    /// Derive RGB→XYZ Y-row luma weights from arbitrary [`CustomPrimaries`]
+    /// chromaticities, scaling fixed-point `(qr, qg, qb)` to sum to `220`.
+    pub fn for_custom_primaries(cp: &CustomPrimaries) -> Self {
+        let (r, g, b) = cp.chromaticity();
+        let w = cp.white_point().xy();
+        weights_from_chromaticities(r, g, b, w).unwrap_or_else(bt601)
+    }
+
+    /// Pick weights from a [`ColorSpace`] (honoring both standard
+    /// [`Primaries`] and [`CustomPrimaries`]).
+    pub fn for_color_space(color: &ColorSpace) -> Self {
+        if let Some(p) = color.primaries() {
+            Self::for_primaries(p)
+        } else if let Some(cp) = color.custom_primaries() {
+            Self::for_custom_primaries(cp)
+        } else {
+            bt601()
+        }
+    }
+}
+
+/// Derive `(kr, kg, kb)` = Y-row of the unadapted RGB→XYZ matrix from CIE 1931
+/// chromaticities `(xr, yr), (xg, yg), (xb, yb)` and white point `(xw, yw)`,
+/// and scale `(qr, qg, qb)` to sum to [`LUMA_SUM_220`].
+fn weights_from_chromaticities(
+    r: (f32, f32),
+    g: (f32, f32),
+    b: (f32, f32),
+    w: (f32, f32),
+) -> Option<LumaWeights> {
+    let (xr, yr) = (r.0 as f64, r.1 as f64);
+    let (xg, yg) = (g.0 as f64, g.1 as f64);
+    let (xb, yb) = (b.0 as f64, b.1 as f64);
+    let (xw, yw) = (w.0 as f64, w.1 as f64);
+    if yw <= 0.0 || !yw.is_finite() {
+        return None;
+    }
+    let zr = 1.0 - xr - yr;
+    let zg = 1.0 - xg - yg;
+    let zb = 1.0 - xb - yb;
+
+    // Matrix M whose columns are [x, y, z]^T of R, G, B.
+    let m00 = xr;
+    let m01 = xg;
+    let m02 = xb;
+    let m10 = yr;
+    let m11 = yg;
+    let m12 = yb;
+    let m20 = zr;
+    let m21 = zg;
+    let m22 = zb;
+
+    let det = m00 * (m11 * m22 - m12 * m21) - m01 * (m10 * m22 - m12 * m20)
+        + m02 * (m10 * m21 - m11 * m20);
+    if det.abs() < 1e-12 || !det.is_finite() {
+        return None;
+    }
+
+    let wx = xw / yw;
+    let wy = 1.0_f64;
+    let wz = (1.0 - xw - yw) / yw;
+
+    // Cramer's rule for [Sr, Sg, Sb] = M^-1 * W_xyz.
+    let sr = (wx * (m11 * m22 - m12 * m21) - m01 * (wy * m22 - m12 * wz)
+        + m02 * (wy * m21 - m11 * wz))
+        / det;
+    let sg = (m00 * (wy * m22 - m12 * wz) - wx * (m10 * m22 - m12 * m20)
+        + m02 * (m10 * wz - wy * m20))
+        / det;
+    let sb = (m00 * (m11 * wz - wy * m21) - m01 * (m10 * wz - wy * m20)
+        + wx * (m10 * m21 - m11 * m20))
+        / det;
+
+    let kr = sr * yr;
+    let kg = sg * yg;
+    let kb = sb * yb;
+    if !(kr.is_finite() && kg.is_finite() && kb.is_finite()) {
+        return None;
+    }
+    let scale = LUMA_SUM_220 as f64;
+    let qr = (kr * scale).round() as i32;
+    let qg = (kg * scale).round() as i32;
+    let qb = LUMA_SUM_220 - qr - qg;
+    Some(LumaWeights {
+        kr: kr as f32,
+        kg: kg as f32,
+        kb: kb as f32,
+        qr,
+        qg,
+        qb,
+    })
 }
 
 /// BT.601 weights — the analyzer's historical baseline; preserved
 /// for sRGB / BT.709 inputs to keep the trained threshold contract.
 #[inline]
-const fn bt601() -> LumaWeights {
+pub(crate) const fn bt601() -> LumaWeights {
     LumaWeights {
         kr: 0.299,
         kg: 0.587,
@@ -166,14 +266,23 @@ const fn adobe_rgb() -> LumaWeights {
 mod tests {
     use super::*;
 
-    /// fp + integer weights both sum close to unity / 256.
+    /// fp + integer weights both sum close to unity / 220 for every standard primary set.
     #[test]
     fn weights_sum_to_unity_for_every_primary_set() {
         for &p in &[
-            ColorPrimaries::Bt709,
-            ColorPrimaries::Bt2020,
-            ColorPrimaries::DisplayP3,
-            ColorPrimaries::AdobeRgb,
+            Primaries::Bt709,
+            Primaries::Bt2020,
+            Primaries::DisplayP3,
+            Primaries::AdobeRgb,
+            Primaries::DciP3,
+            Primaries::Bt601,
+            Primaries::Bt470Bg,
+            Primaries::Bt470M,
+            Primaries::Smpte240M,
+            Primaries::Ebu3213,
+            Primaries::GenericFilm,
+            Primaries::Xyz,
+            Primaries::Unknown,
         ] {
             let w = LumaWeights::for_primaries(p);
             let f_sum = w.kr + w.kg + w.kb;
@@ -190,11 +299,33 @@ mod tests {
     }
 
     #[test]
+    fn custom_primaries_derive_accurate_luma_weights() {
+        for cp in [
+            CustomPrimaries::ACES_AP0,
+            CustomPrimaries::ACES_CG,
+            CustomPrimaries::PROPHOTO_RGB,
+        ] {
+            let w = LumaWeights::for_custom_primaries(&cp);
+            let f_sum = w.kr + w.kg + w.kb;
+            assert!(
+                (f_sum - 1.0).abs() < 1e-3,
+                "custom {cp:?}: sum {f_sum}, expected ≈ 1.0"
+            );
+            assert_eq!(w.qr + w.qg + w.qb, LUMA_SUM_220);
+        }
+        // ACEScg Y-row is well-known: ~(0.2722, 0.6741, 0.0537)
+        let cg = LumaWeights::for_custom_primaries(&CustomPrimaries::ACES_CG);
+        assert!((cg.kr - 0.2722).abs() < 1e-3, "ACEScg kr={}", cg.kr);
+        assert!((cg.kg - 0.6741).abs() < 1e-3, "ACEScg kg={}", cg.kg);
+        assert!((cg.kb - 0.0537).abs() < 1e-3, "ACEScg kb={}", cg.kb);
+    }
+
+    #[test]
     fn bt709_path_returns_bt601_baseline() {
         // Trained-threshold preservation: sRGB / BT.709 inputs MUST
         // continue to use BT.601 weights so the existing thresholds
         // keep their meaning.
-        let w = LumaWeights::for_primaries(ColorPrimaries::Bt709);
+        let w = LumaWeights::for_primaries(Primaries::Bt709);
         assert_eq!(w.kr, 0.299);
         assert_eq!(w.kg, 0.587);
         assert_eq!(w.kb, 0.114);
@@ -204,9 +335,13 @@ mod tests {
     #[test]
     fn wide_gamut_paths_diverge_from_bt601() {
         for &p in &[
-            ColorPrimaries::Bt2020,
-            ColorPrimaries::DisplayP3,
-            ColorPrimaries::AdobeRgb,
+            Primaries::Bt2020,
+            Primaries::DisplayP3,
+            Primaries::AdobeRgb,
+            Primaries::DciP3,
+            Primaries::Bt601,
+            Primaries::Bt470Bg,
+            Primaries::Ebu3213,
         ] {
             let w = LumaWeights::for_primaries(p);
             assert_ne!(

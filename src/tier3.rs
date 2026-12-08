@@ -608,7 +608,7 @@ fn luma_histogram_stats(stream: &mut RowStream<'_>) -> LumaHistStats {
     // bytes interpreted with the right matrix (BT.2020 for Rec.2020,
     // etc.). sRGB/BT.709 keeps the BT.601 baseline (66/129/25) so
     // the trained histogram thresholds still apply.
-    let w = crate::luma::LumaWeights::for_primaries(stream.primaries());
+    let w = stream.luma_weights();
     let qr = w.qr as u32;
     let qg = w.qg as u32;
     let qb = w.qb as u32;
@@ -960,7 +960,7 @@ fn dct_stats<R: ChunkInput>(stream: &mut RowStream<'_>, max_blocks: usize) -> Ti
     // pipeline with the right matrix for their primaries; sRGB /
     // BT.709 keeps the BT.601 baseline (66/129/25) so trained
     // thresholds still apply.
-    let lw = crate::luma::LumaWeights::for_primaries(stream.primaries());
+    let lw = stream.luma_weights();
     let qr = lw.qr;
     let qg = lw.qg;
     let qb = lw.qb;

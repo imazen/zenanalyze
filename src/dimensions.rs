@@ -1,7 +1,7 @@
-//! Dimension features — pure descriptor math, no per-pixel work.
+//! Dimension features — pure format/layout math, no per-pixel work.
 //!
-//! Computes the dimension features from `(width, height, descriptor)`:
-//! `PixelCount`, `LogPixels`, `MinDim`, `MaxDim`, `BitmapBytes`,
+//! Computes the dimension features from `(width, height, format)` or
+//! `PlanarView`: `PixelCount`, `LogPixels`, `MinDim`, `MaxDim`, `BitmapBytes`,
 //! `AspectMinOverMax`, `LogAspectAbs`, `BlockMisalignment{8,32}`,
 //! `LogPaddedPixels{8,16,32}`, `ChannelCount`. See issue #42.
 //!
@@ -9,38 +9,54 @@
 //! unconditionally — the `into_results` filter then drops any features
 //! the caller didn't request. The cost is a handful of integer ops
 //! plus one `ln`; under 10 ns per call on a 7950X.
-//!
-//! ## Block-misalignment math
-//!
-//! `block_loss(N)` is the fraction of *padding* pixels needed to
-//! round the visible image up to a complete `N × N` grid:
-//!
-//! ```text
-//! padded(N) = ((N - w % N) % N + w) * ((N - h % N) % N + h)
-//! loss(N)   = padded(N) / (w * h) - 1.0
-//! ```
-//!
-//! Examples:
-//! - 256×256 at N=8: 0.0 (already aligned)
-//! - 257×257 at N=8: 264*264/(257*257) - 1 ≈ 5.5 %
-//! - 1000×1 at N=8: 1000*8/(1000*1) - 1 = 7.0
-//!
-//! The codec applies its per-block overhead (DCT, prediction signal-
-//! ing, motion vectors) to padded blocks too — this fraction is
-//! exactly the "wasted" overhead vs a perfectly-aligned image.
 
-use zenpixels::PixelDescriptor;
+use zenpixels::{PixelFormat, PlanarView};
 
 use crate::feature::RawAnalysis;
 
-/// Populate the dimension fields on `raw`. Always-on — no
-/// `requested` gate here; the `into_results` translator filters per
-/// the caller's `FeatureSet` after the fact.
+/// Populate the dimension fields on `raw` for a packed [`PixelFormat`].
 pub(crate) fn populate_dimensions(
     raw: &mut RawAnalysis,
     width: u32,
     height: u32,
-    descriptor: PixelDescriptor,
+    format: &PixelFormat,
+) {
+    let layout = format.layout();
+    let channels = layout.channels() as u32;
+    let bpp = layout.bytes_per_pixel() as u64;
+    let pixels_u64 = (width as u64) * (height as u64);
+    let bitmap_bytes = pixels_u64.saturating_mul(bpp);
+    populate_dimensions_common(raw, width, height, channels, bitmap_bytes);
+}
+
+/// Populate the dimension fields on `raw` for a [`PlanarView`].
+///
+/// `channel_count` is the total logical component count across planes
+/// (e.g. I420 / NV12 = 3, YUVA420 = 4, Y400 = 1).
+/// `bitmap_bytes` sums `(plane.width * plane.height * components * sample_bytes)`
+/// across all planes (e.g. I420 8-bit = `W*H + 2*(ceil(W/2)*ceil(H/2))`).
+pub(crate) fn populate_dimensions_planar(raw: &mut RawAnalysis, planar: &PlanarView<'_>) {
+    let mut channels = 0u32;
+    let mut bitmap_bytes = 0u64;
+    for plane in planar.planes() {
+        let pf = plane.format();
+        let comps = u64::from(pf.components());
+        channels = channels.saturating_add(u32::from(pf.components()));
+        let plane_bytes = (plane.width() as u64)
+            .saturating_mul(plane.height() as u64)
+            .saturating_mul(comps)
+            .saturating_mul(pf.sample().byte_size() as u64);
+        bitmap_bytes = bitmap_bytes.saturating_add(plane_bytes);
+    }
+    populate_dimensions_common(raw, planar.width(), planar.height(), channels, bitmap_bytes);
+}
+
+fn populate_dimensions_common(
+    raw: &mut RawAnalysis,
+    width: u32,
+    height: u32,
+    channel_count: u32,
+    bitmap_bytes: u64,
 ) {
     let w64 = width as u64;
     let h64 = height as u64;
@@ -54,14 +70,8 @@ pub(crate) fn populate_dimensions(
     };
     raw.min_dim = width.min(height);
     raw.max_dim = width.max(height);
-
-    let channels = descriptor.layout().channels() as u64;
-    let bytes_per_sample = descriptor.channel_type().byte_size() as u64;
-    raw.channel_count = channels as u32;
-    let bytes_u64 = pixels_u64
-        .saturating_mul(channels)
-        .saturating_mul(bytes_per_sample);
-    raw.bitmap_bytes = bytes_u64 as f32;
+    raw.channel_count = channel_count;
+    raw.bitmap_bytes = bitmap_bytes as f32;
 
     let (mn, mx) = if width <= height {
         (width as f32, height as f32)
@@ -69,26 +79,15 @@ pub(crate) fn populate_dimensions(
         (height as f32, width as f32)
     };
     raw.aspect_min_over_max = if mx == 0.0 { 0.0 } else { mn / mx };
-    // |ln(w/h)| = ln(max/min) since max ≥ min ≥ 0; the abs falls out
-    // of the swap above. Avoid a redundant ln(w/h) + abs() — costs a
-    // log either way but this form skips one reciprocal.
     raw.log_aspect_abs = if mn == 0.0 || mx == 0.0 {
         0.0
     } else {
         (mx / mn).ln()
     };
 
-    // BlockMisalignment: only `_8` (anchor) and `_32` (DCT-32 / modular
-    // group) ship. `_16` was redundant with `_8` (Spearman 0.96 on
-    // zenavif) and `_64` redundant with `_32` (Spearman 0.998).
     raw.block_misalignment_8 = block_misalignment(width, height, 8);
     raw.block_misalignment_32 = block_misalignment(width, height, 32);
 
-    // LogPaddedPixels{8,16,32}: log of the codec's encoded surface
-    // area at each block grid. Equals `LogPixels` for aligned sources,
-    // slightly larger for off-bucket sizes. The 64×64 variant was
-    // retired 2026-05-02 (id 104 reserved) after the LOO retrain
-    // showed it dropped argmin accuracy by 13.6pp at our data scale.
     raw.log_padded_pixels_8 = log_padded_pixels(width, height, 8);
     raw.log_padded_pixels_16 = log_padded_pixels(width, height, 16);
     raw.log_padded_pixels_32 = log_padded_pixels(width, height, 32);
@@ -135,16 +134,16 @@ fn block_misalignment(width: u32, height: u32, block: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenpixels::PixelDescriptor;
+    use zenpixels::{PixelFormat, PlanarBuf, PlaneBuf, PlaneFormat, PlaneRole, SampleType};
 
-    fn rgb8() -> PixelDescriptor {
-        PixelDescriptor::RGB8_SRGB
+    fn rgb8() -> PixelFormat {
+        PixelFormat::RGB8_SRGB
     }
 
     #[test]
     fn aligned_square_has_zero_misalignment() {
         let mut raw = RawAnalysis::default();
-        populate_dimensions(&mut raw, 256, 256, rgb8());
+        populate_dimensions(&mut raw, 256, 256, &rgb8());
         assert_eq!(raw.pixel_count, 65_536);
         assert_eq!(raw.min_dim, 256);
         assert_eq!(raw.max_dim, 256);
@@ -157,8 +156,7 @@ mod tests {
     #[test]
     fn off_by_one_257_square_loses_about_5_percent_at_8() {
         let mut raw = RawAnalysis::default();
-        populate_dimensions(&mut raw, 257, 257, rgb8());
-        // padded 264×264, loss = 264*264/(257*257) - 1 ≈ 0.0552
+        populate_dimensions(&mut raw, 257, 257, &rgb8());
         assert!(
             (raw.block_misalignment_8 - 0.0552).abs() < 1e-3,
             "got {}",
@@ -169,30 +167,19 @@ mod tests {
     #[test]
     fn extreme_strip_pegs_aspect_signals() {
         let mut raw = RawAnalysis::default();
-        populate_dimensions(&mut raw, 1024, 1, rgb8());
+        populate_dimensions(&mut raw, 1024, 1, &rgb8());
         assert_eq!(raw.min_dim, 1);
         assert_eq!(raw.max_dim, 1024);
-        assert!(
-            (raw.aspect_min_over_max - 1.0 / 1024.0).abs() < 1e-6,
-            "got {}",
-            raw.aspect_min_over_max
-        );
-        // |ln(1024/1)| = ln(1024) ≈ 6.931
-        assert!(
-            (raw.log_aspect_abs - 6.931_472).abs() < 1e-3,
-            "got {}",
-            raw.log_aspect_abs
-        );
+        assert!((raw.aspect_min_over_max - 1.0 / 1024.0).abs() < 1e-6);
+        assert!((raw.log_aspect_abs - 6.931_472).abs() < 1e-3);
     }
 
     #[test]
     fn portrait_and_landscape_have_same_log_aspect_abs() {
         let mut a = RawAnalysis::default();
         let mut b = RawAnalysis::default();
-        populate_dimensions(&mut a, 800, 600, rgb8());
-        populate_dimensions(&mut b, 600, 800, rgb8());
-        // Symmetry check: a strip is the same extremity score whether
-        // it's tall or wide.
+        populate_dimensions(&mut a, 800, 600, &rgb8());
+        populate_dimensions(&mut b, 600, 800, &rgb8());
         assert!((a.log_aspect_abs - b.log_aspect_abs).abs() < 1e-6);
         assert!((a.aspect_min_over_max - b.aspect_min_over_max).abs() < 1e-6);
     }
@@ -200,40 +187,27 @@ mod tests {
     #[test]
     fn log_pixels_matches_expected() {
         let mut raw = RawAnalysis::default();
-        populate_dimensions(&mut raw, 1024, 1024, rgb8());
-        // ln(1024^2) = 2 ln 1024 ≈ 13.863
+        populate_dimensions(&mut raw, 1024, 1024, &rgb8());
         assert!((raw.log_pixels - 13.863).abs() < 1e-2);
     }
 
     #[test]
     fn log_padded_pixels_aligned_matches_log_pixels() {
         let mut raw = RawAnalysis::default();
-        populate_dimensions(&mut raw, 256, 256, rgb8());
-        // 256 is a multiple of 8/16/32 — all padded values equal
-        // the visible log_pixels.
-        assert!(
-            (raw.log_padded_pixels_8 - raw.log_pixels).abs() < 1e-5,
-            "8: padded={}, log_pixels={}",
-            raw.log_padded_pixels_8,
-            raw.log_pixels
-        );
+        populate_dimensions(&mut raw, 256, 256, &rgb8());
+        assert!((raw.log_padded_pixels_8 - raw.log_pixels).abs() < 1e-5);
         assert!((raw.log_padded_pixels_16 - raw.log_pixels).abs() < 1e-5);
         assert!((raw.log_padded_pixels_32 - raw.log_pixels).abs() < 1e-5);
     }
 
     #[test]
     fn log_padded_pixels_off_by_one_pads_up() {
-        // 257×257 → padded to 264, 272, 288 for blocks 8, 16, 32.
         let mut raw = RawAnalysis::default();
-        populate_dimensions(&mut raw, 257, 257, rgb8());
+        populate_dimensions(&mut raw, 257, 257, &rgb8());
         let expect_8 = ((264u64 * 264u64) as f64).ln() as f32;
         let expect_16 = ((272u64 * 272u64) as f64).ln() as f32;
         let expect_32 = ((288u64 * 288u64) as f64).ln() as f32;
-        assert!(
-            (raw.log_padded_pixels_8 - expect_8).abs() < 1e-5,
-            "got {}",
-            raw.log_padded_pixels_8
-        );
+        assert!((raw.log_padded_pixels_8 - expect_8).abs() < 1e-5);
         assert!((raw.log_padded_pixels_16 - expect_16).abs() < 1e-5);
         assert!((raw.log_padded_pixels_32 - expect_32).abs() < 1e-5);
     }
@@ -241,41 +215,79 @@ mod tests {
     #[test]
     fn bitmap_bytes_includes_channels_and_byte_depth() {
         let mut raw = RawAnalysis::default();
-        // RGB8 = 3 channels × 1 byte/sample.
-        populate_dimensions(&mut raw, 100, 100, PixelDescriptor::RGB8_SRGB);
+        populate_dimensions(&mut raw, 100, 100, &PixelFormat::RGB8_SRGB);
         assert_eq!(raw.bitmap_bytes, (100 * 100 * 3) as f32);
         assert_eq!(raw.channel_count, 3);
 
-        // RGBA16 = 4 channels × 2 bytes/sample.
         let mut raw = RawAnalysis::default();
-        populate_dimensions(&mut raw, 100, 100, PixelDescriptor::RGBA16_SRGB);
+        populate_dimensions(&mut raw, 100, 100, &PixelFormat::RGBA16_SRGB);
         assert_eq!(raw.bitmap_bytes, (100 * 100 * 4 * 2) as f32);
         assert_eq!(raw.channel_count, 4);
 
-        // RGBAF32 = 4 channels × 4 bytes/sample.
         let mut raw = RawAnalysis::default();
-        populate_dimensions(&mut raw, 100, 100, PixelDescriptor::RGBAF32_LINEAR);
+        populate_dimensions(&mut raw, 100, 100, &PixelFormat::RGBAF32_LINEAR);
         assert_eq!(raw.bitmap_bytes, (100 * 100 * 4 * 4) as f32);
         assert_eq!(raw.channel_count, 4);
     }
 
     #[test]
-    fn block_misalignment_strict_strip() {
-        // 1000 × 1 at block=8 → padded to 1000 × 8, loss = 8x - 1 = 7.
+    fn planar_dimensions_count_logical_channels_and_summed_plane_bytes() {
+        let (w, h) = (101u32, 99u32);
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let y = PlaneBuf::new(w, h, PlaneFormat::new(PlaneRole::Y, SampleType::U8)).unwrap();
+        let cb = PlaneBuf::new(
+            cw,
+            ch,
+            PlaneFormat::new(PlaneRole::Cb, SampleType::U8).with_subsampling_420(),
+        )
+        .unwrap();
+        let cr = PlaneBuf::new(
+            cw,
+            ch,
+            PlaneFormat::new(PlaneRole::Cr, SampleType::U8).with_subsampling_420(),
+        )
+        .unwrap();
+        let p = PlanarBuf::new(w, h, vec![y, cb, cr]).unwrap();
         let mut raw = RawAnalysis::default();
-        populate_dimensions(&mut raw, 1000, 1, rgb8());
-        assert!(
-            (raw.block_misalignment_8 - 7.0).abs() < 1e-3,
-            "got {}",
-            raw.block_misalignment_8
-        );
+        populate_dimensions_planar(&mut raw, &p.as_view());
+        assert_eq!(raw.channel_count, 3);
+        let expect_bytes = (w * h + 2 * cw * ch) as f32;
+        assert_eq!(raw.bitmap_bytes, expect_bytes);
+
+        // YUVA420 = 4 channels
+        let y = PlaneBuf::new(w, h, PlaneFormat::new(PlaneRole::Y, SampleType::U8)).unwrap();
+        let cb = PlaneBuf::new(
+            cw,
+            ch,
+            PlaneFormat::new(PlaneRole::Cb, SampleType::U8).with_subsampling_420(),
+        )
+        .unwrap();
+        let cr = PlaneBuf::new(
+            cw,
+            ch,
+            PlaneFormat::new(PlaneRole::Cr, SampleType::U8).with_subsampling_420(),
+        )
+        .unwrap();
+        let a = PlaneBuf::new(w, h, PlaneFormat::new(PlaneRole::Alpha, SampleType::U8)).unwrap();
+        let pa = PlanarBuf::new(w, h, vec![y, cb, cr, a]).unwrap();
+        let mut raw = RawAnalysis::default();
+        populate_dimensions_planar(&mut raw, &pa.as_view());
+        assert_eq!(raw.channel_count, 4);
+        assert_eq!(raw.bitmap_bytes, (2 * w * h + 2 * cw * ch) as f32);
+    }
+
+    #[test]
+    fn block_misalignment_strict_strip() {
+        let mut raw = RawAnalysis::default();
+        populate_dimensions(&mut raw, 1000, 1, &rgb8());
+        assert!((raw.block_misalignment_8 - 7.0).abs() < 1e-3);
     }
 
     #[test]
     fn zero_dim_inputs_are_safe() {
         let mut raw = RawAnalysis::default();
-        populate_dimensions(&mut raw, 0, 100, rgb8());
-        // No panics, no NaN, all zeros.
+        populate_dimensions(&mut raw, 0, 100, &rgb8());
         assert_eq!(raw.pixel_count, 0);
         assert_eq!(raw.log_pixels, 0.0);
         assert_eq!(raw.bitmap_bytes, 0.0);

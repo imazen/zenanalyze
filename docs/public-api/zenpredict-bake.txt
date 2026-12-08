@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenpredict-bake.txt 264 lines (supported surface) | zenpredict-bake.features.txt 0 added (features: fit-yj,generic-powf,std) | zenpredict-bake.internal.txt 12 lines (12 hidden + 0 excluded-feature)
+# files: zenpredict-bake.txt 268 lines (supported surface) | zenpredict-bake.features.txt 0 added (features: fit-yj,generic-powf,std) | zenpredict-bake.internal.txt 12 lines (12 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -16,7 +16,7 @@
 #   inherent methods                           13
 #   struct fields                             137
 #   enum variants                              61
-#   trait roster entries (type × trait)        58
+#   trait roster entries (type × trait)        96
 #   auto-trait-complete types                  19
 #
 # per-module pub lines:
@@ -270,23 +270,27 @@ pub fn bake_from_json_str(&str) -> core::result::Result<alloc::vec::Vec<u8>, Bak
 pub fn bake_optimized(&BakeRequest<'_>) -> core::result::Result<alloc::vec::Vec<u8>, BakeError>
 pub fn bake_optimized_with(&BakeRequest<'_>, &OptimizeConfig) -> core::result::Result<alloc::vec::Vec<u8>, BakeError>
 
-## trait impls (19 types)
+## trait impls (23 types)
 
-ActivationJson: Clone, Copy, Debug, serde_core::de::Deserialize<'de>
-AppendError: Clone, Debug, Display, Eq, Error, PartialEq
-BakeError: Clone, Debug, Display, Eq, Error, PartialEq
-BakeJsonError: Debug, Display, Error, From<BakeError>
-BakeLayerJson: Debug, serde_core::de::Deserialize<'de>
-BakeRequestJson: Debug, serde_core::de::Deserialize<'de>
-DtypeJson: Clone, Copy, Debug, serde_core::de::Deserialize<'de>
-FeatureBoundJson: Clone, Copy, Debug, serde_core::de::Deserialize<'de>
-MetadataEntryJson: Debug, serde_core::de::Deserialize<'de>
-OptimizeConfig: Clone, Copy, Debug, Default
-OutputSpecJson: Clone, Debug, serde_core::de::Deserialize<'de>
-OutputTransformJson: Clone, Copy, Debug, Default, serde_core::de::Deserialize<'de>
-SparseOverrideJson: Clone, Copy, Debug, serde_core::de::Deserialize<'de>
-input_program::InputOpJson: Debug, serde_core::de::Deserialize<'de>
-input_program::InputProgramJson: Debug, serde_core::de::Deserialize<'de>
+ActivationJson: Clone, Copy, Debug, Forget, Move, serde_core::de::Deserialize<'de>
+AppendError: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq
+BakeError: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq
+BakeJsonError: Debug, Display, Error, Forget, From<BakeError>, Move
+BakeLayer<'a>: Forget, Move
+BakeLayerJson: Debug, Forget, Move, serde_core::de::Deserialize<'de>
+BakeMetadataEntry<'a>: Forget, Move
+BakeRequest<'a>: Forget, Move
+BakeRequestBuilder<'a>: Forget, Move
+BakeRequestJson: Debug, Forget, Move, serde_core::de::Deserialize<'de>
+DtypeJson: Clone, Copy, Debug, Forget, Move, serde_core::de::Deserialize<'de>
+FeatureBoundJson: Clone, Copy, Debug, Forget, Move, serde_core::de::Deserialize<'de>
+MetadataEntryJson: Debug, Forget, Move, serde_core::de::Deserialize<'de>
+OptimizeConfig: Clone, Copy, Debug, Default, Forget, Move
+OutputSpecJson: Clone, Debug, Forget, Move, serde_core::de::Deserialize<'de>
+OutputTransformJson: Clone, Copy, Debug, Default, Forget, Move, serde_core::de::Deserialize<'de>
+SparseOverrideJson: Clone, Copy, Debug, Forget, Move, serde_core::de::Deserialize<'de>
+input_program::InputOpJson: Debug, Forget, Move, serde_core::de::Deserialize<'de>
+input_program::InputProgramJson: Debug, Forget, Move, serde_core::de::Deserialize<'de>
 zenpredict::bounds::FeatureBound: From<FeatureBoundJson>
 zenpredict::model::Activation: From<ActivationJson>
 zenpredict::model::WeightDtype: From<DtypeJson>

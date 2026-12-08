@@ -32,7 +32,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 use zenanalyze::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::{PixelFormat, PixelView};
 
 const NEW_HVS_FEATURES: &[(&str, AnalysisFeature)] = &[
     (
@@ -117,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     out_header.extend_from_slice(&appended_cols);
     writeln!(out, "{}", out_header.join("\t"))?;
 
-    let descriptor = PixelDescriptor::RGB8_SRGB;
+    let descriptor = PixelFormat::RGB8_SRGB;
     // Build the query — we only need the new HVS features, since all
     // other columns pass through from the input. Saves analyzer work.
     let mut feats = FeatureSet::default();
@@ -154,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        let new_vals: Vec<f32> = match compute_hvs(image_path, width, height, &query, descriptor) {
+        let new_vals: Vec<f32> = match compute_hvs(image_path, width, height, &query, &descriptor) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("row {}: failed on {} — {}", n_rows + 1, image_path, e);
@@ -205,7 +205,7 @@ fn compute_hvs(
     width: u32,
     height: u32,
     query: &AnalysisQuery,
-    descriptor: PixelDescriptor,
+    descriptor: &PixelFormat,
 ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
     let img = ImageReader::open(image_path)?.decode()?;
     let img = img.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
@@ -213,7 +213,7 @@ fn compute_hvs(
     let (w, h) = (rgb.width(), rgb.height());
     let bytes = rgb.into_raw();
     let stride = (w as usize) * 3;
-    let slice = PixelSlice::new(&bytes, w, h, stride, descriptor)
+    let slice = PixelView::new(&bytes, w, h, stride, descriptor)
         .map_err(|e| format!("PixelSlice::new: {e}"))?;
     let results =
         zenanalyze::analyze_features(slice, query).map_err(|e| format!("analyze_features: {e}"))?;

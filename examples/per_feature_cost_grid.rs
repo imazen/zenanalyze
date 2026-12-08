@@ -45,7 +45,7 @@ use std::time::Instant;
 
 use zenanalyze::analyze_features;
 use zenanalyze::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 
 #[path = "common/mod.rs"]
 mod common;
@@ -56,12 +56,12 @@ use common::{ALL_SIDES, Class, build, classes};
 fn median_ns(buf: &[u8], side: u32, query: &AnalysisQuery) -> f64 {
     let stride = side as usize * 3;
     let run = || {
-        let s = PixelSlice::new(
+        let s = PixelView::new(
             std::hint::black_box(buf),
             side,
             side,
             stride,
-            PixelDescriptor::RGB8_SRGB,
+            &zenpixels::formats::RGB8_SRGB,
         )
         .unwrap();
         std::hint::black_box(analyze_features(s, query)).unwrap();

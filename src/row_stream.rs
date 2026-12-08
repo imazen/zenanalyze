@@ -1,69 +1,62 @@
-//! On-demand RGB8 row source for the analyzer.
+//! On-demand RGB8 / RGBF32 row source for the analyzer.
 //!
-//! The analyzer never materializes a full RGB8 buffer for non-RGB8
-//! inputs. Each tier asks for one (or a few) rows at a time; a
-//! [`RowStream`] either borrows them straight out of the source slice
-//! (zero-copy when the descriptor is already RGB8 / RGB8_SRGB) or
-//! converts row-by-row through `zenpixels-convert::RowConverter`.
-//!
-//! Total scratch never exceeds one row of RGB8 plus the converter's
-//! internal scratch — no per-image allocation that scales with height.
-//!
-//! ## Why row-pull instead of one big buffer
-//!
-//! Tier 1 sparse-stripe samples ~h/8 rows in the worst case (a
-//! 1-row stripe step on a small image), but typically reads only
-//! ~500k pixels' worth of rows. Tier 2 walks (a0, a1, a2) in a
-//! 3-row sliding window. Tier 3 entropy reads every 4th pixel of
-//! every row, and the high-freq DCT samples 256 8×8 blocks. None
-//! of these need the full image resident in RGB8.
+//! The analyzer never materializes a full RGB8 buffer for non-RGB8 or planar
+//! inputs. Each tier asks for one (or a few) rows at a time; a [`RowStream`]
+//! either:
+//! - borrows rows directly out of an interleaved `RGB8` [`PixelView`]
+//!   (zero-copy, zero scratch allocation),
+//! - runs a zero-`RowPlan` SIMD fast path (`RGBA8`/`BGRA8`/`BGR8`/`Gray8`/`GrayA8`)
+//!   for full-range non-HDR `U8` inputs,
+//! - converts row-by-row through `zenpixels-convert::RowPlan` (with full SIMD
+//!   `Accelerators::ALL`) or `HdrAnalysisConverter` / `LinearAnalysisConverter`, or
+//! - streams seam-free haloed bands (`BAND_ROWS = 16` rounded up to `max_vy`)
+//!   from a [`PlanarView`] with zero full-frame allocation and 0-bit parity
+//!   against full-frame `reconstruct_to_buf`.
 
 use core::ops::Range;
 
+use archmage::autoversion;
 use linear_srgb::precise::linear_to_srgb_extended;
-use zenpixels::{PixelDescriptor, PixelSlice, TransferFunction};
-use zenpixels_convert::RowConverter;
+use zenpixels::{
+    AlphaMode, ChannelOrder, ChromaSiting, ColorSpace, PixelFormat, PixelView, PixelViewMut,
+    PlanarView, PlaneRole, Primaries, SampleLayout, SampleType, SignalRange, Transfer,
+};
+use zenpixels_convert::{
+    Accelerators, ConvertPolicy, PlanarReconstructionOptions, RowPlan, reconstruct_planar_into,
+};
 
 use crate::hdr_compat::{HdrAnalysisConverter, LinearAnalysisConverter};
+use crate::luma::LumaWeights;
 
 const PQ_PEAK_NITS: f32 = 10000.0;
 const DEFAULT_DIFFUSE_WHITE_NITS: f32 = 203.0;
+const BAND_ROWS_TARGET: u32 = 16;
 
-/// Diffuse-white exposure anchor for the normalized-linear path. PQ linear is
-/// absolute (1.0 = 10000 nits) so it scales by `10000 / diffuse_white` to put
-/// the signaled diffuse white at 1.0 (matching SDR); SDR and HLG already sit at
-/// relative [0, 1], so the anchor is 1.0. Reads
-/// [`ColorContext::diffuse_white`](zenpixels::ColorContext) when signaled,
-/// defaulting to BT.2408 (203 nits) for PQ otherwise. A linear ×scale, NOT a
-/// tone curve.
-fn anchor_scale(slice: &PixelSlice<'_>) -> f32 {
-    if slice.descriptor().transfer != TransferFunction::Pq {
+/// Canonical planar reconstruction options shared by `RowStream` and
+/// `tier_depth::scan_depth_planar`: siting-exact separable bilinear upsampling,
+/// falling back to `ChromaSiting::Left` when a subsampled source declares
+/// `ChromaSiting::Unknown`.
+#[inline]
+pub(crate) const fn planar_recon_options() -> PlanarReconstructionOptions {
+    PlanarReconstructionOptions::bilinear().with_unknown_siting_fallback(ChromaSiting::Left)
+}
+
+/// Diffuse-white exposure anchor for the normalized-linear path.
+fn anchor_scale_for_color(color: &ColorSpace) -> f32 {
+    if color.transfer() != Some(Transfer::Pq) {
         return 1.0;
     }
-    let nits = slice
-        .color_context()
-        .and_then(|c| c.diffuse_white)
+    let nits = color
+        .diffuse_white()
         .map(|d| d.nits())
         .unwrap_or(DEFAULT_DIFFUSE_WHITE_NITS);
     PQ_PEAK_NITS / nits.max(1.0)
 }
 
-/// Quantize one RGBF32_LINEAR row (as native-endian f32 bytes, 12 B/px) to
-/// display-range RGB8. `scale` is the diffuse-white **linear** anchor (1.0 = diffuse
-/// white); the per-channel pipeline is `linear → ×anchor → sRGB OETF → ×255`, so the
-/// displayable range lands in perceptual sRGB **identical to the default gamma path**
-/// (an SDR scene scores the same whether delivered as SDR or in an HDR envelope, to
-/// sRGB round-trip precision). The exposure anchor stays in linear — where it is
-/// physically a ×scale — and the OETF is the perceptual re-encode. Super-white HDR
-/// (after the anchor) hard-clips to 255 here — RGB8 cannot hold it; the f32 path
-/// ([`normalize_linear_row_f32`]) preserves it, and the depth tier carries the
-/// envelope separately.
+/// Quantize one RGBF32_LINEAR row (native-endian f32 bytes, 12 B/px) to
+/// display-range RGB8.
 #[inline]
 fn normalize_linear_row(lin_bytes: &[u8], scale: f32, clip: bool, dst: &mut [u8]) {
-    // `cap` clamps the anchored-linear value at diffuse white (1.0) when the
-    // diffuse-white-clip mode is on, so super-white highlights flatten to
-    // display-white and the content tiers stay SDR-invariant; `+∞` is a no-op
-    // (min(x, ∞) == x for all finite x), so the non-clip path is byte-identical.
     let cap = if clip { 1.0 } else { f32::INFINITY };
     for (px, out) in lin_bytes.chunks_exact(12).zip(dst.chunks_exact_mut(3)) {
         let r = f32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
@@ -76,19 +69,9 @@ fn normalize_linear_row(lin_bytes: &[u8], scale: f32, clip: bool, dst: &mut [u8]
 }
 
 /// Decode + diffuse-white-anchor one `RGBF32_LINEAR` row to **unclamped**
-/// display-scaled f32 — the HDR-correct counterpart to [`normalize_linear_row`].
-/// Same `linear → ×anchor → sRGB OETF → ×255` pipeline, but **no upper clamp**, so
-/// super-white HDR (linear past the diffuse-white anchor) survives as `> 255.0`
-/// instead of hard-clipping. Below diffuse white the values are byte-for-byte the
-/// perceptual sRGB the u8 / default-gamma paths produce (to round-trip precision);
-/// above it the OETF extends past 255.0, so the content tiers see the genuine HDR
-/// highlight signal rather than a clipped plateau. `scale` is the linear anchor
-/// (1.0 = diffuse white); `linear_to_srgb_extended` is sign-preserving, so rare
-/// out-of-gamut negatives pass through as small negatives rather than NaNs.
+/// display-scaled f32 (`> 255.0` survives for HDR super-white).
 #[inline]
 fn normalize_linear_row_f32(lin_bytes: &[u8], scale: f32, clip: bool, dst: &mut [f32]) {
-    // See [`normalize_linear_row`] for `cap`: `1.0` flattens super-white when the
-    // clip mode is on; `+∞` is a no-op so the un-clipped path is unchanged.
     let cap = if clip { 1.0 } else { f32::INFINITY };
     for (px, out) in lin_bytes.chunks_exact(12).zip(dst.chunks_exact_mut(3)) {
         let r = f32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
@@ -100,185 +83,693 @@ fn normalize_linear_row_f32(lin_bytes: &[u8], scale: f32, clip: bool, dst: &mut 
     }
 }
 
-/// Pull RGB8 rows from any [`PixelSlice`].
-///
-/// Holds either:
-/// - a borrowed `PixelSlice` already in RGB8 layout (every fetched
-///   row is a sub-slice of the original buffer, zero-copy), OR
-/// - a borrowed `PixelSlice` plus a `RowConverter` that emits one
-///   row at a time into an internal `width * 3` byte scratch buffer.
-pub struct RowStream<'a> {
-    inner: Inner<'a>,
-    width: u32,
-    height: u32,
-    /// Source primaries — captured at construction so per-primaries
-    /// luma weights / chroma matrices can be looked up by tier code
-    /// without holding a back-reference to the slice.
-    primaries: zenpixels::ColorPrimaries,
-    /// Row-of-RGB8 scratch reused across `fetch_into` and `borrow_row`.
-    scratch: Vec<u8>,
-    /// Intermediate `width * 3` f32 (as bytes) row for the
-    /// `LinearNormalized` path only; empty otherwise.
-    lin_scratch: Vec<u8>,
+/// Zero-`RowPlan` SIMD fast paths for full-range, non-HDR, `BitPacking::Full` `U8` layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fast8Kind {
+    Rgba,
+    Bgra,
+    Bgr,
+    Gray,
+    GrayAlpha,
 }
 
-enum Inner<'a> {
-    Native(PixelSlice<'a>),
-    /// 32-bpp RGBA-family layout (RGBA8 / BGRA8 / Rgbx8 / Bgrx8).
-    /// Skips `RowConverter` entirely — populates the row scratch
-    /// with a tight strip-alpha-and-maybe-swap pass that's an order
-    /// of magnitude cheaper than the converter's full
-    /// transfer + matrix + narrow path. The converter alloc + setup
-    /// cost is also gone. Saves ~1 ms / 4 K row in profiles.
-    StripAlpha8 {
-        slice: PixelSlice<'a>,
-        /// Byte indices within each 4-byte source pixel that map to
-        /// `[R, G, B]` in the output. RGBA8 / Rgbx8 ⇒ `[0, 1, 2]`,
-        /// BGRA8 / Bgrx8 ⇒ `[2, 1, 0]`. Resolved at construction so
-        /// the inner loop is branch-free.
-        rgb_idx: [u8; 3],
-    },
-    Convert {
-        slice: PixelSlice<'a>,
-        converter: RowConverter,
-    },
-    HdrCompatibility {
-        slice: PixelSlice<'a>,
-        converter: Box<HdrAnalysisConverter>,
-    },
-    /// Diffuse-white-normalized linear-light path (opt-in, linear-light
-    /// analysis only). Decodes the source row to RGBF32_LINEAR, applies the
-    /// diffuse-white exposure anchor (a linear ×scale, NOT a tone curve), then
-    /// re-encodes through the sRGB OETF to display range. Because the OETF matches
-    /// the default gamma path's perceptual encoding, the **displayable** range
-    /// yields the same features as plain SDR (to sRGB round-trip precision) — an
-    /// SDR scene scores identically whether delivered as SDR or in an HDR envelope.
-    /// The u8 fetch clips super-white to 255; the f32 fetch
-    /// ([`RowStream::fetch_f32_into`]) lets it extend past 255 so the content tiers
-    /// see HDR highlights, not a clipped plateau.
-    LinearNormalized {
-        slice: PixelSlice<'a>,
-        /// Source descriptor → RGBF32_LINEAR.
+/// How a reconstructed planar band is turned into RGB8 (or RGBF32_LINEAR).
+enum PlanarPost {
+    /// `recon_buf` is already packed `RGB8` — zero extra copy/convert!
+    DirectRgb8,
+    /// `recon_buf` is packed `RGBA8` — strip alpha via `garb::bytes::rgba_to_rgb`.
+    StripRgba8,
+    /// `recon_buf` is `RGBF32` / `RGBAF32` HDR -> `HdrAnalysisConverter` -> `rgb8_band`.
+    Hdr(Box<HdrAnalysisConverter>),
+    /// `recon_buf` is `RGBF32` / `RGBAF32` -> `LinearAnalysisConverter` -> `lin_band`.
+    Linear {
         converter: Box<LinearAnalysisConverter>,
-        /// `anchor_scale(slice)`: the **linear** diffuse-white anchor (1.0 = diffuse
-        /// white, PQ/HLG exposure normalized to the signaled diffuse white). The sRGB
-        /// OETF + ×255 to display range happen in `normalize_linear_row*`, so this
-        /// stays the pure linear ×scale the exposure anchor physically is.
         scale: f32,
-        /// Diffuse-white-clip mode: when `true`, `normalize_linear_row*` clamps the
-        /// anchored-linear value at 1.0 (diffuse white) so super-white highlights
-        /// flatten and the content tiers stay SDR-invariant (clip-and-separate).
         clip: bool,
     },
 }
 
-impl<'a> RowStream<'a> {
-    /// Build a row stream over `slice`. Picks the zero-copy path when
-    /// the descriptor is layout-compatible with `RGB8`; otherwise
-    /// constructs a `RowConverter` to `RGB8_SRGB`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying `RowConverter` construction error if
-    /// the source descriptor isn't convertible (e.g. CMYK without a
-    /// CMS plugin).
-    pub fn new(slice: PixelSlice<'a>) -> Result<Self, String> {
-        let width = slice.width();
-        let height = slice.rows();
-        let desc = slice.descriptor();
+/// Reusable haloed band cache for [`PlanarView`] streaming.
+struct PlanarBandCache<'a> {
+    planar: &'a PlanarView<'a>,
+    band_rows: u32,
+    halo: u32,
+    cached_y0: u32,
+    cached_y1: u32,
+    cached_sub_y0: u32,
+    options: PlanarReconstructionOptions,
+    recon_format: PixelFormat,
+    recon_stride: usize,
+    recon_buf: Vec<u8>,
+    /// Interior `band_rows * width * 3` RGB8 buffer (used for `StripRgba8` and `Hdr`;
+    /// empty for `DirectRgb8` and `Linear`).
+    rgb8_band: Vec<u8>,
+    /// Interior `band_rows * width * 12` RGBF32_LINEAR buffer (used for `Linear` only).
+    lin_band: Vec<u8>,
+    post: PlanarPost,
+}
 
-        // Native path: any 24bpp layout that's byte-equivalent to RGB8
-        // (RGB8 / RGB8_SRGB / RGB8 with non-sRGB transfer/primaries).
-        // We treat the bytes as display-space RGB regardless of the
-        // transfer function — the analyzer math doesn't care about
-        // gamma; the trees were trained on the same display-space
-        // semantics.
-        let rgb8_compat = desc.layout_compatible(PixelDescriptor::RGB8);
+impl<'a> PlanarBandCache<'a> {
+    fn new(planar: &'a PlanarView<'a>, linear_light: bool, clip: bool) -> Result<Self, String> {
+        let width = planar.width();
+        let width_usize = width as usize;
+        let has_alpha = planar.plane_by_role(PlaneRole::Alpha).is_some();
+        let default_color = ColorSpace::SRGB;
+        let color = planar.color().unwrap_or(&default_color);
+        let tf = color.transfer().unwrap_or(Transfer::Unknown);
+        let is_hdr = matches!(tf, Transfer::Pq | Transfer::Hlg(_));
 
-        // Strip-alpha fast path: 32-bpp RGBA-class layouts. The RGB
-        // tiers want display-space RGB samples; for opaque or
-        // straight-alpha sources, that's just the colour bytes with
-        // alpha dropped (channel-order re-mapped for BGRA). The full
-        // RowConverter machinery is overkill for that case — building
-        // the converter alone allocates and bakes a multi-stage plan,
-        // and `convert_row` does work that's wasted when the
-        // destination is the same channel type, same transfer, just
-        // 4 → 3 bytes per pixel.
-        let strip_idx = strip_alpha_indices(desc.format);
+        let use_f32_recon = linear_light || is_hdr;
+        let recon_layout = match (use_f32_recon, has_alpha) {
+            (true, true) => SampleLayout::RGBAF32,
+            (true, false) => SampleLayout::RGBF32,
+            (false, true) => SampleLayout::RGBA8,
+            (false, false) => SampleLayout::RGB8,
+        };
+        let recon_format = derive_planar_recon_format(planar, recon_layout)?;
+        let recon_bpp = recon_layout.bytes_per_pixel();
+        let recon_stride = width_usize
+            .checked_mul(recon_bpp)
+            .ok_or_else(|| "planar band row stride overflow".to_string())?;
 
-        let inner = if rgb8_compat {
-            Inner::Native(slice)
-        } else if let Some(rgb_idx) = strip_idx {
-            Inner::StripAlpha8 { slice, rgb_idx }
-        } else if matches!(desc.transfer, TransferFunction::Pq | TransferFunction::Hlg) {
-            Inner::HdrCompatibility {
-                slice,
-                converter: Box::new(HdrAnalysisConverter::new(desc, width)?),
-            }
+        let max_vy = planar
+            .planes()
+            .iter()
+            .map(|p| u32::from(p.format().subsampling_divisors().1))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let halo = if max_vy > 1 { max_vy } else { 0 };
+        let band_rows = BAND_ROWS_TARGET.div_ceil(max_vy) * max_vy;
+
+        let max_sub_rows = (band_rows + 2 * halo) as usize;
+        let recon_bytes = max_sub_rows
+            .checked_mul(recon_stride)
+            .ok_or_else(|| "planar band buffer size overflow".to_string())?;
+        let mut recon_buf = Vec::new();
+        recon_buf
+            .try_reserve_exact(recon_bytes)
+            .map_err(|e| format!("planar band allocation failed: {e}"))?;
+        recon_buf.resize(recon_bytes, 0);
+
+        let options = planar_recon_options();
+
+        let (post, rgb8_band, lin_band) = if linear_light {
+            let scale = anchor_scale_for_color(color);
+            let converter = Box::new(LinearAnalysisConverter::new(&recon_format, width)?);
+            let lin_bytes = (band_rows as usize)
+                .checked_mul(width_usize)
+                .and_then(|n| n.checked_mul(12))
+                .ok_or_else(|| "planar linear band overflow".to_string())?;
+            let mut lb = Vec::new();
+            lb.try_reserve_exact(lin_bytes)
+                .map_err(|e| format!("planar linear band allocation failed: {e}"))?;
+            lb.resize(lin_bytes, 0);
+            (
+                PlanarPost::Linear {
+                    converter,
+                    scale,
+                    clip,
+                },
+                Vec::new(),
+                lb,
+            )
+        } else if is_hdr {
+            let converter = Box::new(HdrAnalysisConverter::new(&recon_format, width)?);
+            let rgb_bytes = (band_rows as usize)
+                .checked_mul(width_usize)
+                .and_then(|n| n.checked_mul(3))
+                .ok_or_else(|| "planar rgb8 band overflow".to_string())?;
+            let mut rb = Vec::new();
+            rb.try_reserve_exact(rgb_bytes)
+                .map_err(|e| format!("planar rgb8 band allocation failed: {e}"))?;
+            rb.resize(rgb_bytes, 0);
+            (PlanarPost::Hdr(converter), rb, Vec::new())
+        } else if has_alpha {
+            let rgb_bytes = (band_rows as usize)
+                .checked_mul(width_usize)
+                .and_then(|n| n.checked_mul(3))
+                .ok_or_else(|| "planar rgb8 band overflow".to_string())?;
+            let mut rb = Vec::new();
+            rb.try_reserve_exact(rgb_bytes)
+                .map_err(|e| format!("planar rgb8 band allocation failed: {e}"))?;
+            rb.resize(rgb_bytes, 0);
+            (PlanarPost::StripRgba8, rb, Vec::new())
         } else {
-            // Convert to plain RGB8_SRGB on the way in. The transfer
-            // function difference vs the native input has at most
-            // a few-LSB effect on luma/chroma stats and matches what
-            // the coefficient reference path does (it loads via
-            // `image::open(...).to_rgb8()` which is also a sRGB
-            // assumption).
-            let converter = RowConverter::new(desc, PixelDescriptor::RGB8_SRGB)
-                .map_err(|e| format!("RowConverter::new failed: {:?}", e))?;
-            Inner::Convert { slice, converter }
+            (PlanarPost::DirectRgb8, Vec::new(), Vec::new())
         };
 
-        let scratch_len = (width as usize).saturating_mul(3);
+        // Validate the planar view up front on a 1-row slice so unsupported
+        // layouts / missing color tags fail cleanly at `RowStream::from_planar`
+        // instead of panicking on the first `borrow_row` call.
+        if planar.width() > 0 && planar.height() > 0 {
+            let probe_h = (1 + halo).min(planar.height());
+            let probe_sub = planar
+                .sub_rows(0, probe_h)
+                .map_err(|e| format!("planar sub_rows validation failed: {e:?}"))?;
+            let need = (probe_h as usize) * recon_stride;
+            let mut probe_dst = PixelViewMut::new(
+                &mut recon_buf[..need],
+                width,
+                probe_h,
+                recon_stride,
+                &recon_format,
+            )
+            .map_err(|e| format!("planar destination view creation failed: {e:?}"))?;
+            reconstruct_planar_into(&probe_sub, &mut probe_dst, &options)
+                .map_err(|e| format!("planar reconstruction failed: {e:?}"))?;
+        }
+
+        Ok(Self {
+            planar,
+            band_rows,
+            halo,
+            cached_y0: 0,
+            cached_y1: 0,
+            cached_sub_y0: 0,
+            options,
+            recon_format,
+            recon_stride,
+            recon_buf,
+            rgb8_band,
+            lin_band,
+            post,
+        })
+    }
+
+    /// Ensure the band covering luma row `y` is materialized in cache.
+    fn ensure_band(&mut self, y: u32) {
+        if y >= self.cached_y0 && y < self.cached_y1 {
+            return;
+        }
+        let width = self.planar.width();
+        let height = self.planar.height();
+        let unit = self.halo.max(1);
+        let b0 = (y / unit) * unit;
+        // Adaptive band height: sequential continuations (`b0 == self.cached_y1`
+        // after an active band) reconstruct a full `band_rows` (16-row) band to
+        // amortize the vertical chroma halo, while strided / random-access jumps
+        // (Tier 1 sparse stripes, Palette, Tier 3 DCT blocks) reconstruct only
+        // `unit` (`max_vy`, 1-2 rows) so unused rows are never reconstructed.
+        let sequential = self.cached_y1 > self.cached_y0 && b0 == self.cached_y1;
+        let span = if sequential { self.band_rows } else { unit };
+        let b1 = (b0 + span).min(height);
+        let sub_y0 = b0.saturating_sub(self.halo);
+        let sub_y1 = (b1 + self.halo).min(height);
+        let sub_h = sub_y1 - sub_y0;
+
+        let sub_view = self
+            .planar
+            .sub_rows(sub_y0, sub_h)
+            .expect("valid planar band sub_rows");
+        let need = (sub_h as usize) * self.recon_stride;
+        let mut dst_mut = PixelViewMut::new(
+            &mut self.recon_buf[..need],
+            width,
+            sub_h,
+            self.recon_stride,
+            &self.recon_format,
+        )
+        .expect("valid planar band dst");
+        reconstruct_planar_into(&sub_view, &mut dst_mut, &self.options)
+            .expect("planar band reconstruction");
+
+        let interior_start = (b0 - sub_y0) as usize;
+        let interior_rows = (b1 - b0) as usize;
+        let rgb_row_len = (width as usize) * 3;
+        let lin_row_len = (width as usize) * 12;
+
+        match &mut self.post {
+            PlanarPost::DirectRgb8 => {}
+            PlanarPost::StripRgba8 => {
+                let rgba_len = (width as usize) * 4;
+                for i in 0..interior_rows {
+                    let src_off = (interior_start + i) * self.recon_stride;
+                    let dst_off = i * rgb_row_len;
+                    garb::bytes::rgba_to_rgb(
+                        &self.recon_buf[src_off..src_off + rgba_len],
+                        &mut self.rgb8_band[dst_off..dst_off + rgb_row_len],
+                    )
+                    .unwrap();
+                }
+            }
+            PlanarPost::Hdr(converter) => {
+                for i in 0..interior_rows {
+                    let src_off = (interior_start + i) * self.recon_stride;
+                    let dst_off = i * rgb_row_len;
+                    converter.convert_row(
+                        &self.recon_buf[src_off..src_off + self.recon_stride],
+                        &mut self.rgb8_band[dst_off..dst_off + rgb_row_len],
+                        width,
+                    );
+                }
+            }
+            PlanarPost::Linear { converter, .. } => {
+                for i in 0..interior_rows {
+                    let src_off = (interior_start + i) * self.recon_stride;
+                    let dst_off = i * lin_row_len;
+                    converter.convert_row(
+                        &self.recon_buf[src_off..src_off + self.recon_stride],
+                        &mut self.lin_band[dst_off..dst_off + lin_row_len],
+                        width,
+                    );
+                }
+            }
+        }
+
+        self.cached_y0 = b0;
+        self.cached_y1 = b1;
+        self.cached_sub_y0 = sub_y0;
+    }
+
+    fn fetch_rgb8(&mut self, y: u32, dst: &mut [u8]) {
+        self.ensure_band(y);
+        let row_len = (self.planar.width() as usize) * 3;
+        match &self.post {
+            PlanarPost::DirectRgb8 => {
+                let off = ((y - self.cached_sub_y0) as usize) * self.recon_stride;
+                dst[..row_len].copy_from_slice(&self.recon_buf[off..off + row_len]);
+            }
+            PlanarPost::StripRgba8 | PlanarPost::Hdr(_) => {
+                let off = ((y - self.cached_y0) as usize) * row_len;
+                dst[..row_len].copy_from_slice(&self.rgb8_band[off..off + row_len]);
+            }
+            PlanarPost::Linear { scale, clip, .. } => {
+                let lin_len = (self.planar.width() as usize) * 12;
+                let off = ((y - self.cached_y0) as usize) * lin_len;
+                normalize_linear_row(
+                    &self.lin_band[off..off + lin_len],
+                    *scale,
+                    *clip,
+                    &mut dst[..row_len],
+                );
+            }
+        }
+    }
+
+    fn fetch_f32(&mut self, y: u32, dst: &mut [f32]) {
+        self.ensure_band(y);
+        let row_len = (self.planar.width() as usize) * 3;
+        match &self.post {
+            PlanarPost::DirectRgb8 => {
+                let off = ((y - self.cached_sub_y0) as usize) * self.recon_stride;
+                for (d, &b) in dst[..row_len]
+                    .iter_mut()
+                    .zip(&self.recon_buf[off..off + row_len])
+                {
+                    *d = b as f32;
+                }
+            }
+            PlanarPost::StripRgba8 | PlanarPost::Hdr(_) => {
+                let off = ((y - self.cached_y0) as usize) * row_len;
+                for (d, &b) in dst[..row_len]
+                    .iter_mut()
+                    .zip(&self.rgb8_band[off..off + row_len])
+                {
+                    *d = b as f32;
+                }
+            }
+            PlanarPost::Linear { scale, clip, .. } => {
+                let lin_len = (self.planar.width() as usize) * 12;
+                let off = ((y - self.cached_y0) as usize) * lin_len;
+                normalize_linear_row_f32(
+                    &self.lin_band[off..off + lin_len],
+                    *scale,
+                    *clip,
+                    &mut dst[..row_len],
+                );
+            }
+        }
+    }
+
+    fn borrow_rgb8<'b>(&'b mut self, y: u32, scratch: &'b mut [u8]) -> &'b [u8] {
+        self.ensure_band(y);
+        let row_len = (self.planar.width() as usize) * 3;
+        match &self.post {
+            PlanarPost::DirectRgb8 => {
+                let off = ((y - self.cached_sub_y0) as usize) * self.recon_stride;
+                &self.recon_buf[off..off + row_len]
+            }
+            PlanarPost::StripRgba8 | PlanarPost::Hdr(_) => {
+                let off = ((y - self.cached_y0) as usize) * row_len;
+                &self.rgb8_band[off..off + row_len]
+            }
+            PlanarPost::Linear { scale, clip, .. } => {
+                let lin_len = (self.planar.width() as usize) * 12;
+                let off = ((y - self.cached_y0) as usize) * lin_len;
+                normalize_linear_row(
+                    &self.lin_band[off..off + lin_len],
+                    *scale,
+                    *clip,
+                    &mut scratch[..row_len],
+                );
+                &scratch[..row_len]
+            }
+        }
+    }
+}
+
+/// Derive the full-range destination [`PixelFormat`] that `reconstruct_planar_into`
+/// expects for `planar` reconstructed into `dst_layout`.
+pub(crate) fn derive_planar_recon_format(
+    planar: &PlanarView<'_>,
+    dst_layout: SampleLayout,
+) -> Result<PixelFormat, String> {
+    let has_alpha = planar.plane_by_role(PlaneRole::Alpha).is_some();
+    let dst_alpha = if dst_layout.order().has_padding_slot() {
+        AlphaMode::Undefined
+    } else if dst_layout.order().has_alpha_slot() {
+        if has_alpha {
+            match planar.effective_alpha() {
+                Some(AlphaMode::Premultiplied) => AlphaMode::Premultiplied,
+                Some(AlphaMode::Opaque) => AlphaMode::Opaque,
+                _ => AlphaMode::Straight,
+            }
+        } else {
+            AlphaMode::Opaque
+        }
+    } else {
+        AlphaMode::None
+    };
+
+    let color = planar.color().ok_or_else(|| {
+        "PlanarView has no attached ColorSpace (call with_color before analyzing)".to_string()
+    })?;
+    let is_gray_dst = dst_layout.order().is_gray_family();
+
+    let dst_color = match color {
+        ColorSpace::Gray {
+            transfer,
+            diffuse_white,
+            ..
+        } if is_gray_dst => ColorSpace::Gray {
+            transfer: *transfer,
+            range: SignalRange::Full,
+            alpha: dst_alpha,
+            diffuse_white: *diffuse_white,
+        },
+        ColorSpace::Gray {
+            transfer,
+            diffuse_white,
+            ..
+        } => ColorSpace::Rgb {
+            primaries: Primaries::Bt709,
+            transfer: *transfer,
+            range: SignalRange::Full,
+            alpha: dst_alpha,
+            diffuse_white: *diffuse_white,
+        },
+        ColorSpace::Rgb {
+            primaries,
+            transfer,
+            diffuse_white,
+            ..
+        } => ColorSpace::Rgb {
+            primaries: *primaries,
+            transfer: *transfer,
+            range: SignalRange::Full,
+            alpha: dst_alpha,
+            diffuse_white: *diffuse_white,
+        },
+        ColorSpace::RgbCustom {
+            primaries,
+            transfer,
+            diffuse_white,
+            ..
+        } => ColorSpace::rgb_custom(
+            **primaries,
+            *transfer,
+            SignalRange::Full,
+            dst_alpha,
+            *diffuse_white,
+        ),
+        other => {
+            return Err(format!(
+                "Unsupported PlanarView ColorSpace for analysis: {other:?}"
+            ));
+        }
+    };
+
+    PixelFormat::new(dst_layout, dst_color)
+        .map_err(|e| format!("Invalid planar reconstruction format: {e:?}"))
+}
+
+/// Pull RGB8 rows from any [`PixelView`] or [`PlanarView`].
+pub struct RowStream<'a> {
+    inner: Inner<'a>,
+    width: u32,
+    height: u32,
+    primaries: Primaries,
+    luma_weights: LumaWeights,
+    known_grayscale: bool,
+    /// Row-of-RGB8 scratch reused across `fetch_into` and `borrow_row`.
+    /// Empty (`Vec::new()`) for `Inner::Native` and direct planar RGB8!
+    scratch: Vec<u8>,
+    /// Intermediate `width * 3` f32 (as bytes) row for packed `LinearNormalized` only.
+    lin_scratch: Vec<u8>,
+}
+
+enum Inner<'a> {
+    Native(PixelView<'a>),
+    Fast8 {
+        view: PixelView<'a>,
+        kind: Fast8Kind,
+    },
+    Convert {
+        view: PixelView<'a>,
+        plan: Box<RowPlan>,
+    },
+    HdrCompatibility {
+        view: PixelView<'a>,
+        converter: Box<HdrAnalysisConverter>,
+    },
+    LinearNormalized {
+        view: PixelView<'a>,
+        converter: Box<LinearAnalysisConverter>,
+        scale: f32,
+        clip: bool,
+    },
+    Planar(Box<PlanarBandCache<'a>>),
+}
+
+impl<'a> RowStream<'a> {
+    /// Build a row stream over `view`. Picks the zero-copy path for full-range
+    /// non-HDR `RGB8`, zero-`RowPlan` SIMD fast paths for full-range non-HDR
+    /// `RGBA8`/`RGBX8`/`BGRA8`/`BGRX8`/`BGR8`/`Gray8`/`GrayA8`, `HdrAnalysisConverter`
+    /// for `Pq`/`Hlg`, or `RowPlan` (with `Accelerators::ALL`) otherwise.
+    pub fn new(view: PixelView<'a>) -> Result<Self, String> {
+        let width = view.width();
+        let height = view.height();
+        let format = view.format();
+        let layout = format.layout();
+        let color = format.color();
+        let sample = layout.sample();
+        let packing = layout.packing();
+        let order = layout.order();
+        let tf = color.transfer().unwrap_or(Transfer::Unknown);
+        let range = color.range().unwrap_or(SignalRange::Full);
+
+        let primaries = color.primaries().unwrap_or(Primaries::Bt709);
+        let luma_weights = LumaWeights::for_color_space(color);
+        let known_grayscale = matches!(order, ChannelOrder::Gray | ChannelOrder::GrayAlpha)
+            || view.attached_claims().all_grayscale;
+
+        let is_u8_full_range =
+            sample == SampleType::U8 && packing.is_full() && range == SignalRange::Full;
+        let is_hdr = matches!(tf, Transfer::Pq | Transfer::Hlg(_));
+        let is_rgb_like_color = matches!(
+            color,
+            ColorSpace::Rgb { .. }
+                | ColorSpace::RgbCustom { .. }
+                | ColorSpace::Icc { .. }
+                | ColorSpace::Untagged { .. }
+        );
+        let is_gray_display_color =
+            matches!(color, ColorSpace::Gray { .. }) && !matches!(tf, Transfer::Linear) && !is_hdr;
+
+        let (inner, needs_scratch) =
+            if is_u8_full_range && is_rgb_like_color && order == ChannelOrder::Rgb && !is_hdr {
+                (Inner::Native(view), false)
+            } else if is_u8_full_range && is_rgb_like_color && !is_hdr {
+                match order {
+                    ChannelOrder::Rgba | ChannelOrder::Rgbx => (
+                        Inner::Fast8 {
+                            view,
+                            kind: Fast8Kind::Rgba,
+                        },
+                        true,
+                    ),
+                    ChannelOrder::Bgra | ChannelOrder::Bgrx => (
+                        Inner::Fast8 {
+                            view,
+                            kind: Fast8Kind::Bgra,
+                        },
+                        true,
+                    ),
+                    ChannelOrder::Bgr => (
+                        Inner::Fast8 {
+                            view,
+                            kind: Fast8Kind::Bgr,
+                        },
+                        true,
+                    ),
+                    _ => {
+                        let plan = build_rgb8_plan(format)?;
+                        (
+                            Inner::Convert {
+                                view,
+                                plan: Box::new(plan),
+                            },
+                            true,
+                        )
+                    }
+                }
+            } else if is_u8_full_range
+                && is_gray_display_color
+                && matches!(order, ChannelOrder::Gray | ChannelOrder::GrayAlpha)
+            {
+                let kind = if order == ChannelOrder::Gray {
+                    Fast8Kind::Gray
+                } else {
+                    Fast8Kind::GrayAlpha
+                };
+                (Inner::Fast8 { view, kind }, true)
+            } else if is_hdr {
+                let converter = Box::new(HdrAnalysisConverter::new(format, width)?);
+                (Inner::HdrCompatibility { view, converter }, true)
+            } else {
+                let plan = build_rgb8_plan(format)?;
+                (
+                    Inner::Convert {
+                        view,
+                        plan: Box::new(plan),
+                    },
+                    true,
+                )
+            };
+
+        let scratch = if needs_scratch {
+            vec![0u8; (width as usize).saturating_mul(3)]
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             inner,
             width,
             height,
-            primaries: desc.primaries,
-            scratch: vec![0u8; scratch_len],
+            primaries,
+            luma_weights,
+            known_grayscale,
+            scratch,
             lin_scratch: Vec::new(),
         })
     }
 
     /// Build a row stream that emits **diffuse-white-normalized linear-light**
-    /// RGB8 (opt-in; for `AnalysisQuery::with_linear_light`). Every row is
-    /// decoded to linear, scaled by the diffuse-white exposure anchor, and
-    /// quantized to display-range RGB8 — so an HDR envelope (PQ/HLG) carrying
-    /// SDR content normalizes back to the same bytes as plain SDR, and every
-    /// content tier reading this stream produces envelope-invariant features in
-    /// its existing combined pass. The default `new` (and its zero-copy fast
-    /// paths) is untouched; this is a separate opt-in constructor.
-    ///
-    /// # Errors
-    /// Returns the `RowConverter` construction error if the source isn't
-    /// convertible to RGBF32_LINEAR.
-    pub fn new_normalized_linear(slice: PixelSlice<'a>, clip: bool) -> Result<Self, String> {
-        let width = slice.width();
-        let height = slice.rows();
-        let desc = slice.descriptor();
-        let scale = anchor_scale(&slice);
-        let converter = Box::new(LinearAnalysisConverter::new(desc, width)?);
+    /// RGB8 / f32 (opt-in; for `AnalysisQuery::with_linear_light`).
+    pub fn new_normalized_linear(view: PixelView<'a>, clip: bool) -> Result<Self, String> {
+        let width = view.width();
+        let height = view.height();
+        let format = view.format();
+        let color = format.color();
+        let scale = anchor_scale_for_color(color);
+        let converter = Box::new(LinearAnalysisConverter::new(format, width)?);
+        let primaries = color.primaries().unwrap_or(Primaries::Bt709);
+        let luma_weights = LumaWeights::for_color_space(color);
+        let known_grayscale = matches!(
+            format.layout().order(),
+            ChannelOrder::Gray | ChannelOrder::GrayAlpha
+        ) || view.attached_claims().all_grayscale;
         let w = width as usize;
         Ok(Self {
             inner: Inner::LinearNormalized {
-                slice,
+                view,
                 converter,
                 scale,
                 clip,
             },
             width,
             height,
-            primaries: desc.primaries,
+            primaries,
+            luma_weights,
+            known_grayscale,
             scratch: vec![0u8; w * 3],
-            lin_scratch: vec![0u8; w * 3 * 4], // w * 3 × f32
+            lin_scratch: vec![0u8; w * 3 * 4],
         })
     }
 
-    /// Source primaries — the analyzer tiers look this up to pick the
-    /// right luma weights for a u8 RGB byte stream that's still in
-    /// the source's primaries (Native zero-copy path) without
-    /// converting. See [`crate::luma::LumaWeights::for_primaries`].
+    /// Build a seam-free banded row stream over a [`PlanarView`] (zero
+    /// full-frame allocation, 0-bit parity with full-frame `reconstruct_to_buf`).
+    pub fn from_planar(planar: &'a PlanarView<'a>) -> Result<Self, String> {
+        Self::from_planar_inner(planar, false, false)
+    }
+
+    /// Build a seam-free banded diffuse-white-normalized linear-light row
+    /// stream over a [`PlanarView`].
+    pub fn from_planar_normalized_linear(
+        planar: &'a PlanarView<'a>,
+        clip: bool,
+    ) -> Result<Self, String> {
+        Self::from_planar_inner(planar, true, clip)
+    }
+
+    fn from_planar_inner(
+        planar: &'a PlanarView<'a>,
+        linear_light: bool,
+        clip: bool,
+    ) -> Result<Self, String> {
+        let width = planar.width();
+        let height = planar.height();
+        let default_color = ColorSpace::SRGB;
+        let color = planar.color().unwrap_or(&default_color);
+        let primaries = color.primaries().unwrap_or(Primaries::Bt709);
+        let luma_weights = LumaWeights::for_color_space(color);
+        let is_mono = planar.plane_by_role(PlaneRole::Y).is_some()
+            && planar.plane_by_role(PlaneRole::Cb).is_none()
+            && planar.plane_by_role(PlaneRole::Cr).is_none()
+            && planar.plane_by_role(PlaneRole::CbCr).is_none()
+            && planar.plane_by_role(PlaneRole::CrCb).is_none();
+        let known_grayscale = is_mono || planar.attached_claims().all_grayscale;
+
+        let cache = Box::new(PlanarBandCache::new(planar, linear_light, clip)?);
+        let scratch = if linear_light {
+            vec![0u8; (width as usize).saturating_mul(3)]
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
+            inner: Inner::Planar(cache),
+            width,
+            height,
+            primaries,
+            luma_weights,
+            known_grayscale,
+            scratch,
+            lin_scratch: Vec::new(),
+        })
+    }
+
+    /// Source primaries for per-primaries luma weight lookup.
     #[inline]
-    pub fn primaries(&self) -> zenpixels::ColorPrimaries {
+    pub fn primaries(&self) -> Primaries {
         self.primaries
+    }
+
+    /// Pre-resolved luma weights (handles both standard [`Primaries`] and
+    /// [`zenpixels::CustomPrimaries`]).
+    #[inline]
+    pub(crate) fn luma_weights(&self) -> LumaWeights {
+        self.luma_weights
+    }
+
+    /// True when the source is guaranteed grayscale (`Gray`/`GrayAlpha`,
+    /// monochrome `PlanarView`, or `SampleClaims::all_grayscale`). Enables O(1)
+    /// short-circuits in `grayscale::scan_strict_grayscale` and `palette::scan_palette`.
+    #[inline]
+    pub(crate) fn is_known_grayscale(&self) -> bool {
+        self.known_grayscale
     }
 
     #[inline]
@@ -291,14 +782,7 @@ impl<'a> RowStream<'a> {
         self.height
     }
 
-    /// Fetch row `y` into `dst[..width*3]`. Caller-provided `dst`
-    /// avoids the borrow-once-then-locked problem when the analyzer
-    /// needs multiple rows simultaneously (Tier 1 stripe, Tier 2
-    /// sliding window, Tier 3 high-freq DCT block).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `y >= height` or `dst.len() < width * 3`.
+    /// Fetch row `y` into `dst[..width*3]`.
     pub fn fetch_into(&mut self, y: u32, dst: &mut [u8]) {
         assert!(
             y < self.height,
@@ -308,45 +792,38 @@ impl<'a> RowStream<'a> {
         let len = self.width as usize * 3;
         assert!(dst.len() >= len, "dst too small for one RGB8 row");
         match &mut self.inner {
-            Inner::Native(slice) => {
-                let row = slice.row(y);
+            Inner::Native(view) => {
+                let row = view.row(y);
                 dst[..len].copy_from_slice(&row[..len]);
             }
-            Inner::StripAlpha8 { slice, rgb_idx } => {
-                strip_alpha_row(slice.row(y), self.width as usize, *rgb_idx, &mut dst[..len]);
+            Inner::Fast8 { view, kind } => {
+                fast8_row(view.row(y), self.width as usize, *kind, &mut dst[..len]);
             }
-            Inner::Convert { slice, converter } => {
-                let src = slice.row(y);
-                converter.convert_row(src, &mut dst[..len], self.width);
+            Inner::Convert { view, plan } => {
+                let src = view.row(y);
+                plan.convert_row_at(y, src, &mut dst[..len], self.width)
+                    .expect("RowPlan::convert_row_at");
             }
-            Inner::HdrCompatibility { slice, converter } => {
-                converter.convert_row(slice.row(y), &mut dst[..len], self.width);
+            Inner::HdrCompatibility { view, converter } => {
+                converter.convert_row(view.row(y), &mut dst[..len], self.width);
             }
             Inner::LinearNormalized {
-                slice,
+                view,
                 converter,
                 scale,
                 clip,
             } => {
-                let src = slice.row(y);
+                let src = view.row(y);
                 converter.convert_row(src, &mut self.lin_scratch[..len * 4], self.width);
                 normalize_linear_row(&self.lin_scratch[..len * 4], *scale, *clip, &mut dst[..len]);
+            }
+            Inner::Planar(cache) => {
+                cache.fetch_rgb8(y, &mut dst[..len]);
             }
         }
     }
 
-    /// Fetch row `y` as **display-scaled f32** into `dst[..width*3]` — the
-    /// f32-linear counterpart to [`Self::fetch_into`] that the HDR-correct
-    /// (f32-kernel) tier path reads. For the linear-normalized inner, super-white
-    /// HDR survives as `> 255.0` (no clamp); the gamma inners widen their u8 bytes
-    /// to f32 unchanged (`0..=255`). Display-white is `255.0` either way, so the
-    /// feature scale matches the u8 path.
-    ///
-    /// Foundation for the f32 tier-kernel HDR-correct path (see
-    /// `docs/f32-hdr-kernels-plan.md`); not yet wired into the tiers.
-    ///
-    /// # Panics
-    /// Panics if `y >= height` or `dst.len() < width * 3`.
+    /// Fetch row `y` as **display-scaled f32** into `dst[..width*3]`.
     pub fn fetch_f32_into(&mut self, y: u32, dst: &mut [f32]) {
         assert!(
             y < self.height,
@@ -357,12 +834,12 @@ impl<'a> RowStream<'a> {
         assert!(dst.len() >= len, "dst too small for one RGB f32 row");
         match &mut self.inner {
             Inner::LinearNormalized {
-                slice,
+                view,
                 converter,
                 scale,
                 clip,
             } => {
-                let src = slice.row(y);
+                let src = view.row(y);
                 converter.convert_row(src, &mut self.lin_scratch[..len * 4], self.width);
                 normalize_linear_row_f32(
                     &self.lin_scratch[..len * 4],
@@ -371,42 +848,44 @@ impl<'a> RowStream<'a> {
                     &mut dst[..len],
                 );
             }
-            Inner::Native(slice) => {
-                let row = slice.row(y);
+            Inner::Native(view) => {
+                let row = view.row(y);
                 for (d, &b) in dst[..len].iter_mut().zip(&row[..len]) {
                     *d = b as f32;
                 }
             }
-            Inner::StripAlpha8 { slice, rgb_idx } => {
-                strip_alpha_row(
-                    slice.row(y),
+            Inner::Fast8 { view, kind } => {
+                fast8_row(
+                    view.row(y),
                     self.width as usize,
-                    *rgb_idx,
+                    *kind,
                     &mut self.scratch[..len],
                 );
                 for (d, &b) in dst[..len].iter_mut().zip(&self.scratch[..len]) {
                     *d = b as f32;
                 }
             }
-            Inner::Convert { slice, converter } => {
-                let src = slice.row(y);
-                converter.convert_row(src, &mut self.scratch[..len], self.width);
+            Inner::Convert { view, plan } => {
+                let src = view.row(y);
+                plan.convert_row_at(y, src, &mut self.scratch[..len], self.width)
+                    .expect("RowPlan::convert_row_at");
                 for (d, &b) in dst[..len].iter_mut().zip(&self.scratch[..len]) {
                     *d = b as f32;
                 }
             }
-            Inner::HdrCompatibility { slice, converter } => {
-                converter.convert_row(slice.row(y), &mut self.scratch[..len], self.width);
+            Inner::HdrCompatibility { view, converter } => {
+                converter.convert_row(view.row(y), &mut self.scratch[..len], self.width);
                 for (d, &b) in dst[..len].iter_mut().zip(&self.scratch[..len]) {
                     *d = b as f32;
                 }
+            }
+            Inner::Planar(cache) => {
+                cache.fetch_f32(y, &mut dst[..len]);
             }
         }
     }
 
-    /// Borrow row `y` as RGB8. Native path is zero-copy; converting
-    /// path writes into the internal scratch and returns a borrow of
-    /// it (next call invalidates the borrow).
+    /// Borrow row `y` as RGB8.
     pub fn borrow_row(&mut self, y: u32) -> &[u8] {
         assert!(
             y < self.height,
@@ -415,32 +894,33 @@ impl<'a> RowStream<'a> {
         );
         let len = self.width as usize * 3;
         match &mut self.inner {
-            Inner::Native(slice) => &slice.row(y)[..len],
-            Inner::StripAlpha8 { slice, rgb_idx } => {
-                strip_alpha_row(
-                    slice.row(y),
+            Inner::Native(view) => &view.row(y)[..len],
+            Inner::Fast8 { view, kind } => {
+                fast8_row(
+                    view.row(y),
                     self.width as usize,
-                    *rgb_idx,
+                    *kind,
                     &mut self.scratch[..len],
                 );
                 &self.scratch[..len]
             }
-            Inner::Convert { slice, converter } => {
-                let src = slice.row(y);
-                converter.convert_row(src, &mut self.scratch[..len], self.width);
+            Inner::Convert { view, plan } => {
+                let src = view.row(y);
+                plan.convert_row_at(y, src, &mut self.scratch[..len], self.width)
+                    .expect("RowPlan::convert_row_at");
                 &self.scratch[..len]
             }
-            Inner::HdrCompatibility { slice, converter } => {
-                converter.convert_row(slice.row(y), &mut self.scratch[..len], self.width);
+            Inner::HdrCompatibility { view, converter } => {
+                converter.convert_row(view.row(y), &mut self.scratch[..len], self.width);
                 &self.scratch[..len]
             }
             Inner::LinearNormalized {
-                slice,
+                view,
                 converter,
                 scale,
                 clip,
             } => {
-                let src = slice.row(y);
+                let src = view.row(y);
                 converter.convert_row(src, &mut self.lin_scratch[..len * 4], self.width);
                 normalize_linear_row(
                     &self.lin_scratch[..len * 4],
@@ -450,29 +930,12 @@ impl<'a> RowStream<'a> {
                 );
                 &self.scratch[..len]
             }
+            Inner::Planar(cache) => cache.borrow_rgb8(y, &mut self.scratch),
         }
     }
 
-    /// Zero-copy borrow of row `y`, **or `None`** when this stream has to
-    /// materialize the row first.
-    ///
-    /// The difference from [`Self::borrow_row`] is the receiver: this takes
-    /// `&self`, so a caller can hold several rows at once. `borrow_row` needs
-    /// `&mut self` because the converting paths write into one shared scratch
-    /// row, which makes a second borrow invalidate the first — and that is why
-    /// every multi-row consumer (Tier 1's stripe, Tier 3's 8-row block band,
-    /// the 2-row XYB-BQuarter window) copies into its own buffer instead.
-    ///
-    /// Only `Inner::Native` — an RGB8 source already in the display domain —
-    /// can answer, because it is the one variant whose rows are already the
-    /// bytes the caller wants, sitting in the source buffer. Everything else
-    /// returns `None` and the caller keeps its copying path, so behaviour is
-    /// identical either way: the bytes handed back here are byte-for-byte the
-    /// ones `fetch_into` would have copied.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `y >= height`.
+    /// Zero-copy borrow of row `y`, or `None` when this stream has to materialize
+    /// the row first.
     pub(crate) fn try_borrow_row(&self, y: u32) -> Option<&[u8]> {
         assert!(
             y < self.height,
@@ -480,26 +943,17 @@ impl<'a> RowStream<'a> {
             self.height
         );
         match &self.inner {
-            Inner::Native(slice) => Some(&slice.row(y)[..self.width as usize * 3]),
+            Inner::Native(view) => Some(&view.row(y)[..self.width as usize * 3]),
             _ => None,
         }
     }
 
-    /// Whether [`Self::try_borrow_row`] can answer for this stream — hoist it
-    /// out of a hot loop rather than re-matching per row.
+    /// Whether [`Self::try_borrow_row`] can answer for this stream.
     pub(crate) fn can_borrow_rows(&self) -> bool {
         matches!(self.inner, Inner::Native(_))
     }
 
-    /// Bulk-fill `dst` with rows `range` packed back-to-back at
-    /// `width * 3` stride. Used by tiers that hold a multi-row
-    /// window (Tier 1 stripe scratch, Tier 2 sliding window, Tier 3
-    /// high-freq DCT 8-row block).
-    ///
-    /// # Panics
-    ///
-    /// Panics if any row is out of bounds, or if `dst` can't hold
-    /// `range.len() * width * 3` bytes.
+    /// Bulk-fill `dst` with rows `range` packed back-to-back at `width * 3` stride.
     pub fn fetch_range(&mut self, range: Range<u32>, dst: &mut [u8]) {
         let row_bytes = self.width as usize * 3;
         let need = range.len() * row_bytes;
@@ -510,82 +964,84 @@ impl<'a> RowStream<'a> {
     }
 }
 
-/// Decide whether a 32-bpp RGBA-class format is the strip-alpha
-/// fast path, and what `[R, G, B]` byte indices within each
-/// 4-byte source pixel map to. Returns `None` for layouts that
-/// genuinely need `RowConverter` (different channel type, gray,
-/// CMYK, Oklab, …) or for non-32-bpp inputs.
-fn strip_alpha_indices(format: zenpixels::PixelFormat) -> Option<[u8; 3]> {
-    use zenpixels::PixelFormat;
-    match format {
-        PixelFormat::Rgba8 | PixelFormat::Rgbx8 => Some([0, 1, 2]),
-        PixelFormat::Bgra8 | PixelFormat::Bgrx8 => Some([2, 1, 0]),
-        // RGBA16 / RGBAF32 / Gray* / CMYK / etc. all need the full
-        // converter — channel type doesn't match RGB8.
-        _ => None,
+/// Build a `RowPlan` converting `src` -> `RGB8_SRGB` with full SIMD
+/// `Accelerators::ALL`. Handles `Transfer::Unknown` by matching the historical
+/// sRGB display fallback when the target is `RGB8_SRGB`.
+fn build_rgb8_plan(src: &PixelFormat) -> Result<RowPlan, String> {
+    let policy = ConvertPolicy::permissive().with_accelerators(Accelerators::ALL);
+    if src.color().transfer() == Some(Transfer::Unknown)
+        && let Some(effective) = src.clone().try_with_transfer(Transfer::Srgb)
+    {
+        return RowPlan::build(&effective, &zenpixels::formats::RGB8_SRGB, &policy, None)
+            .map_err(|e| format!("RowPlan::build failed: {e:?}"));
+    }
+    RowPlan::build(src, &zenpixels::formats::RGB8_SRGB, &policy, None)
+        .map_err(|e| format!("RowPlan::build failed: {e:?}"))
+}
+
+#[inline]
+fn fast8_row(src: &[u8], width: usize, kind: Fast8Kind, dst: &mut [u8]) {
+    let need_dst = width * 3;
+    let dst_row = &mut dst[..need_dst];
+    match kind {
+        Fast8Kind::Rgba => {
+            garb::bytes::rgba_to_rgb(&src[..width * 4], dst_row).unwrap();
+        }
+        Fast8Kind::Bgra => {
+            garb::bytes::bgra_to_rgb(&src[..width * 4], dst_row).unwrap();
+        }
+        Fast8Kind::Bgr => {
+            garb::bytes::rgb_to_bgr(&src[..width * 3], dst_row).unwrap();
+        }
+        Fast8Kind::Gray => {
+            gray8_to_rgb8(&src[..width], dst_row);
+        }
+        Fast8Kind::GrayAlpha => {
+            graya8_to_rgb8(&src[..width * 2], dst_row);
+        }
     }
 }
 
-/// Strip alpha from a 32-bpp RGBA-class row into a tightly packed
-/// 24-bpp RGB8 row, dispatching to garb's SIMD primitives:
-/// `rgba_to_rgb` for the in-order case (`rgb_idx == [0, 1, 2]`,
-/// RGBA / Rgbx sources) and `bgra_to_rgb` for the swapped case
-/// (`rgb_idx == [2, 1, 0]`, BGRA / Bgrx). Both use
-/// `archmage::incant!` to dispatch to AVX2 / NEON / WASM128 / scalar.
-///
-/// Measured ~7× speedup over the previous in-tree scalar strip on a
-/// 2048-px row (0.13 µs vs 0.94 µs). On full-feature analyzer
-/// runs (`FeatureSet::SUPPORTED`, 4 MP RGBA8) the strip cost
-/// dropped from ~5.7 ms total to under 1 ms.
-///
-/// No allocation, no transfer-function math, no f32.
-#[inline]
-fn strip_alpha_row(src: &[u8], width: usize, rgb_idx: [u8; 3], dst: &mut [u8]) {
-    let need_src = width * 4;
-    let need_dst = width * 3;
-    debug_assert!(src.len() >= need_src);
-    debug_assert!(dst.len() >= need_dst);
-    let src_row = &src[..need_src];
-    let dst_row = &mut dst[..need_dst];
-    match rgb_idx {
-        [0, 1, 2] => {
-            // RGBA / Rgbx → drop byte 3, keep 0..3 in order.
-            // garb returns `Result<(), SizeError>`; we already
-            // sized the slices to match, so unwrap is infallible.
-            garb::bytes::rgba_to_rgb(src_row, dst_row).unwrap();
-        }
-        [2, 1, 0] => {
-            // BGRA / Bgrx → drop byte 3, swap 0↔2.
-            garb::bytes::bgra_to_rgb(src_row, dst_row).unwrap();
-        }
-        _ => {
-            // Defensive fallback for any new layout that
-            // `strip_alpha_indices` might map to in the future.
-            // Today only the two cases above reach here.
-            let r = rgb_idx[0] as usize;
-            let g = rgb_idx[1] as usize;
-            let b = rgb_idx[2] as usize;
-            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
-                d[0] = s[r];
-                d[1] = s[g];
-                d[2] = s[b];
-            }
-        }
+#[autoversion(v4x, v4, v3, neon, wasm128, scalar)]
+fn gray8_to_rgb8(src: &[u8], dst: &mut [u8]) {
+    for (&g, px) in src.iter().zip(dst.chunks_exact_mut(3)) {
+        px[0] = g;
+        px[1] = g;
+        px[2] = g;
+    }
+}
+
+#[autoversion(v4x, v4, v3, neon, wasm128, scalar)]
+fn graya8_to_rgb8(src: &[u8], dst: &mut [u8]) {
+    for (ga, px) in src.chunks_exact(2).zip(dst.chunks_exact_mut(3)) {
+        let g = ga[0];
+        px[0] = g;
+        px[1] = g;
+        px[2] = g;
     }
 }
 
 #[cfg(test)]
 mod strip_tests {
     use super::*;
-    use zenpixels::{PixelDescriptor, PixelSlice};
+    use zenpixels::{PixelFormat, PixelView, SampleClaims};
+
+    #[test]
+    fn native_rgb8_has_zero_scratch_allocation() {
+        let rgb = vec![42u8; 32 * 16 * 3];
+        let v = PixelView::new(&rgb, 32, 16, 32 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
+        let stream = RowStream::new(v).unwrap();
+        assert!(stream.can_borrow_rows());
+        assert_eq!(
+            stream.scratch.capacity(),
+            0,
+            "Native path must not allocate scratch"
+        );
+        assert_eq!(stream.lin_scratch.capacity(), 0);
+    }
 
     #[test]
     fn strip_alpha_path_fires_for_rgba8() {
-        // RGBA8 source ⇒ should pick the StripAlpha8 path (not Convert).
-        // Verify by checking that no allocation-heavy converter setup
-        // happens — observable through the strip helper producing
-        // bit-exact output and the rows being identical to a manual
-        // strip.
         let w: u32 = 8;
         let h: u32 = 4;
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
@@ -593,8 +1049,14 @@ mod strip_tests {
             let v = (i & 0xFF) as u8;
             rgba.extend_from_slice(&[v, v.wrapping_add(1), v.wrapping_add(2), 0xFF]);
         }
-        let s =
-            PixelSlice::new(&rgba, w, h, (w * 4) as usize, PixelDescriptor::RGBA8_SRGB).unwrap();
+        let s = PixelView::new(
+            &rgba,
+            w,
+            h,
+            (w * 4) as usize,
+            &zenpixels::formats::RGBA8_SRGB,
+        )
+        .unwrap();
         let mut stream = RowStream::new(s).unwrap();
         let row = stream.borrow_row(0);
         assert_eq!(row.len(), (w * 3) as usize);
@@ -606,18 +1068,88 @@ mod strip_tests {
     }
 
     #[test]
-    fn strip_alpha_path_swaps_channels_for_bgra8() {
-        // BGRA8 ⇒ index map [2, 1, 0]: source bytes [B, G, R, A]
-        // become RGB8 [R, G, B] in the output.
+    fn fast8_paths_handle_bgra8_bgr8_gray8_graya8() {
         let w: u32 = 4;
-        let h: u32 = 1;
         let bgra: Vec<u8> = vec![
             10, 20, 30, 0xFF, 11, 21, 31, 0xFF, 12, 22, 32, 0xFF, 13, 23, 33, 0xFF,
         ];
-        let s =
-            PixelSlice::new(&bgra, w, h, (w * 4) as usize, PixelDescriptor::BGRA8_SRGB).unwrap();
+        let s = PixelView::new(
+            &bgra,
+            w,
+            1,
+            (w * 4) as usize,
+            &zenpixels::formats::BGRA8_SRGB,
+        )
+        .unwrap();
         let mut stream = RowStream::new(s).unwrap();
+        assert_eq!(
+            stream.borrow_row(0),
+            &[30, 20, 10, 31, 21, 11, 32, 22, 12, 33, 23, 13]
+        );
+
+        let bgr: Vec<u8> = vec![10, 20, 30, 11, 21, 31, 12, 22, 32, 13, 23, 33];
+        let s =
+            PixelView::new(&bgr, w, 1, (w * 3) as usize, &zenpixels::formats::BGR8_SRGB).unwrap();
+        let mut stream = RowStream::new(s).unwrap();
+        assert_eq!(
+            stream.borrow_row(0),
+            &[30, 20, 10, 31, 21, 11, 32, 22, 12, 33, 23, 13]
+        );
+
+        let gray: Vec<u8> = vec![10, 50, 128, 255];
+        let s = PixelView::new(&gray, w, 1, w as usize, &zenpixels::formats::GRAY8_SRGB).unwrap();
+        let mut stream = RowStream::new(s).unwrap();
+        assert!(stream.is_known_grayscale());
+        assert_eq!(
+            stream.borrow_row(0),
+            &[10, 10, 10, 50, 50, 50, 128, 128, 128, 255, 255, 255]
+        );
+
+        let graya: Vec<u8> = vec![10, 200, 50, 0, 128, 255, 255, 128];
+        let s = PixelView::new(
+            &graya,
+            w,
+            1,
+            (w * 2) as usize,
+            &zenpixels::formats::GRAYA8_SRGB,
+        )
+        .unwrap();
+        let mut stream = RowStream::new(s).unwrap();
+        assert!(stream.is_known_grayscale());
+        assert_eq!(
+            stream.borrow_row(0),
+            &[10, 10, 10, 50, 50, 50, 128, 128, 128, 255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn narrow_range_u8_does_not_bypass_range_expansion() {
+        let rgb_narrow = vec![16u8, 16, 16, 235, 235, 235];
+        let fmt = PixelFormat::RGB8_SRGB
+            .with_range(SignalRange::Narrow)
+            .unwrap();
+        let v = PixelView::new(&rgb_narrow, 2, 1, 6, &fmt).unwrap();
+        let mut stream = RowStream::new(v).unwrap();
+        assert!(
+            !stream.can_borrow_rows(),
+            "Narrow range must not take Native path"
+        );
         let row = stream.borrow_row(0);
-        assert_eq!(row, &[30, 20, 10, 31, 21, 11, 32, 22, 12, 33, 23, 13]);
+        assert_eq!(&row[0..3], &[0, 0, 0], "studio black 16 must expand to 0");
+        assert_eq!(
+            &row[3..6],
+            &[255, 255, 255],
+            "studio white 235 must expand to 255"
+        );
+    }
+
+    #[test]
+    fn all_grayscale_claim_sets_known_grayscale() {
+        let rgb = vec![100u8; 8 * 8 * 3];
+        let v = PixelView::new(&rgb, 8, 8, 24, &zenpixels::formats::RGB8_SRGB)
+            .unwrap()
+            .with_assumed_claims(SampleClaims::NONE.with_all_grayscale(true));
+        let stream = RowStream::new(v).unwrap();
+        assert!(stream.is_known_grayscale());
     }
 }

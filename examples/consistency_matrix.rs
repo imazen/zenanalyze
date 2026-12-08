@@ -21,7 +21,7 @@
 //! Run: cargo run --release --features experimental,hdr --example consistency_matrix
 
 use zenanalyze::{feature_count, feature_ids, feature_name, feature_vector_all};
-use zenpixels::{PixelDescriptor, PixelSlice, TransferFunction};
+use zenpixels::{PixelFormat, PixelView, Transfer};
 
 const W: u32 = 320;
 const H: u32 = 260; // not %8 → exercises the scalar tail stripe
@@ -57,7 +57,7 @@ fn make_u8() -> Vec<u8> {
     v
 }
 
-fn vec_all(slice: PixelSlice<'_>) -> Vec<f32> {
+fn vec_all(slice: PixelView<'_>) -> Vec<f32> {
     let n = feature_count();
     let mut out = vec![0.0f32; n];
     assert!(
@@ -74,7 +74,14 @@ fn main() {
 
     let u8buf = make_u8();
     let a = vec_all(
-        PixelSlice::new(&u8buf, W, H, (W * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap(),
+        PixelView::new(
+            &u8buf,
+            W,
+            H,
+            (W * 3) as usize,
+            &zenpixels::formats::RGB8_SRGB,
+        )
+        .unwrap(),
     );
 
     let b_u16: Vec<u16> = u8buf
@@ -83,20 +90,22 @@ fn main() {
         .collect();
     let b_bytes: Vec<u8> = b_u16.iter().flat_map(|&v| v.to_ne_bytes()).collect();
     let b = vec_all(
-        PixelSlice::new(
+        PixelView::new(
             &b_bytes,
             W,
             H,
             (W * 6) as usize,
-            PixelDescriptor::RGB16_SRGB,
+            &zenpixels::formats::RGB16_SRGB,
         )
         .unwrap(),
     );
 
     let e_f32: Vec<f32> = u8buf.iter().map(|&c| c as f32 / 255.0).collect();
     let e_bytes: Vec<u8> = e_f32.iter().flat_map(|&v| v.to_ne_bytes()).collect();
-    let e_desc = PixelDescriptor::RGBF32.with_transfer(TransferFunction::Srgb);
-    let e = vec_all(PixelSlice::new(&e_bytes, W, H, (W * 12) as usize, e_desc).unwrap());
+    let e_desc = PixelFormat::RGBF32_LINEAR
+        .with_transfer(Transfer::Srgb)
+        .unwrap();
+    let e = vec_all(PixelView::new(&e_bytes, W, H, (W * 12) as usize, &e_desc).unwrap());
 
     // rel divergence vs A, per feature
     let rel = |va: f32, vx: f32| {

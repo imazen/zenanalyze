@@ -15,7 +15,7 @@
 #   pub consts/statics                         24
 #   inherent methods                           27
 #   enum variants                              10
-#   trait roster entries (type × trait)        50
+#   trait roster entries (type × trait)        72
 #   auto-trait-complete types                  11
 #
 # per-module pub lines:
@@ -99,18 +99,18 @@ pub const fn Request<'a>::select(&self) -> Select<'a>
 
 ## trait impls (12 types)
 
-Catalog<'a>: Clone, Copy, Debug
-FeatureResult<'a>: Clone, Copy, Debug, PartialEq
-FormatError: Clone, Copy, Debug, Display, Eq, Error, PartialEq
+Catalog<'a>: Clone, Copy, Debug, Forget, Move
+FeatureResult<'a>: Clone, Copy, Debug, Forget, Move, PartialEq
+FormatError: Clone, Copy, Debug, Display, Eq, Error, Forget, Move, PartialEq
 NamedFeature<'_>: Display
-NamedFeature<'a>: Clone, Copy, Debug, Eq, Hash, PartialEq, TryFrom<&'a str>
-Offer<'a>: Clone, Copy, Debug
-OwnedFeatureResult: Clone, Debug, From<FeatureResult<'_>>, PartialEq
-OwnedOffer: Clone, Debug
-Provenance<'a>: Clone, Copy, Debug, Eq, PartialEq
-Request<'a>: Clone, Copy, Debug
-Select<'a>: Clone, Copy, Debug
-Value: Clone, Copy, Debug, From<bool>, From<f32>, From<u32>, From<u64>, PartialEq
+NamedFeature<'a>: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq, TryFrom<&'a str>
+Offer<'a>: Clone, Copy, Debug, Forget, Move
+OwnedFeatureResult: Clone, Debug, Forget, From<FeatureResult<'_>>, Move, PartialEq
+OwnedOffer: Clone, Debug, Forget, Move
+Provenance<'a>: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+Request<'a>: Clone, Copy, Debug, Forget, Move
+Select<'a>: Clone, Copy, Debug, Forget, Move
+Value: Clone, Copy, Debug, Forget, From<bool>, From<f32>, From<u32>, From<u64>, Move, PartialEq
 
 ## auto traits
 

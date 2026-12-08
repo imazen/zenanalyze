@@ -6,7 +6,10 @@ mod hdr_compat;
 
 #[cfg(test)]
 mod tests {
-    use zenpixels::{AlphaMode as A, ColorPrimaries as P, TransferFunction as T};
+    use zenpixels::{
+        AlphaMode as A, ChannelOrder as O, ColorSpace, HlgMode, PixelFormat as F, Primaries as P,
+        SampleLayout, SampleType as C, SignalRange, Transfer as T,
+    };
     use zenpixels_legacy::{AlphaMode as OldA, ColorPrimaries as OldP, TransferFunction as OldT};
 
     // Independent historical implementation from zenanalyze 7064f1df,
@@ -39,7 +42,7 @@ mod tests {
             (T::Srgb, OldT::Srgb),
             (T::Bt709, OldT::Bt709),
             (T::Pq, OldT::Pq),
-            (T::Hlg, OldT::Hlg),
+            (T::Hlg(HlgMode::Scene), OldT::Hlg),
             (T::Gamma22, OldT::Gamma22),
             (T::Unknown, OldT::Unknown),
         ];
@@ -51,11 +54,11 @@ mod tests {
             (P::Unknown, OldP::Unknown),
         ];
         let alphas = [
-            (None, None),
-            (Some(A::Undefined), Some(OldA::Undefined)),
-            (Some(A::Straight), Some(OldA::Straight)),
-            (Some(A::Premultiplied), Some(OldA::Premultiplied)),
-            (Some(A::Opaque), Some(OldA::Opaque)),
+            (A::None, None, O::Rgb),
+            (A::Undefined, Some(OldA::Undefined), O::Rgbx),
+            (A::Straight, Some(OldA::Straight), O::Rgba),
+            (A::Premultiplied, Some(OldA::Premultiplied), O::Rgba),
+            (A::Opaque, Some(OldA::Opaque), O::Rgba),
         ];
         let whites = [
             None,
@@ -70,11 +73,18 @@ mod tests {
         let mut compared = 0;
         for &(transfer, old_transfer) in &transfers {
             for (primaries, old_primaries) in primaries {
-                for (alpha, old_alpha) in alphas {
-                    let mut current = zenpixels::PixelDescriptor::RGB8_SRGB;
-                    current.transfer = transfer;
-                    current.primaries = primaries;
-                    current.alpha = alpha;
+                for (alpha, old_alpha, order) in alphas {
+                    let current = F::new(
+                        SampleLayout::new(C::U8, order),
+                        ColorSpace::Rgb {
+                            primaries,
+                            transfer,
+                            range: SignalRange::Full,
+                            alpha,
+                            diffuse_white: None,
+                        },
+                    )
+                    .unwrap();
                     let mut previous = zenpixels_legacy::PixelDescriptor::RGB8_SRGB;
                     previous.transfer = old_transfer;
                     previous.primaries = old_primaries;
@@ -118,7 +128,6 @@ mod tests {
                 }
             }
         }
-        use zenpixels::{ChannelLayout as L, ChannelType as C, PixelDescriptor as D};
         use zenpixels_convert_legacy::{
             AlphaMode as OA, ChannelLayout as OL, ChannelType as OC, ColorPrimaries as OP,
             PixelDescriptor as OD, RowConverter as OldConverter, TransferFunction as OT,
@@ -129,12 +138,12 @@ mod tests {
                 (T::Srgb, OT::Srgb),
                 (T::Bt709, OT::Bt709),
                 (T::Pq, OT::Pq),
-                (T::Hlg, OT::Hlg),
+                (T::Hlg(HlgMode::Scene), OT::Hlg),
                 (T::Gamma22, OT::Gamma22),
                 (T::Unknown, OT::Unknown),
             ]
         } else {
-            vec![(T::Pq, OT::Pq), (T::Hlg, OT::Hlg)]
+            vec![(T::Pq, OT::Pq), (T::Hlg(HlgMode::Scene), OT::Hlg)]
         };
         let output_bpp = if linear { 12 } else { 3 };
         let domain = if linear { "LINEAR" } else { "HDR" };
@@ -146,28 +155,22 @@ mod tests {
             (P::Unknown, OP::Unknown),
         ];
         let layouts = [
-            (L::Rgb, OL::Rgb, None, None, 3usize),
+            (O::Rgb, OL::Rgb, A::None, None, 3usize),
+            (O::Rgbx, OL::Rgba, A::Undefined, Some(OA::Undefined), 4),
+            (O::Rgba, OL::Rgba, A::Straight, Some(OA::Straight), 4),
             (
-                L::Rgba,
+                O::Rgba,
                 OL::Rgba,
-                Some(A::Undefined),
-                Some(OA::Undefined),
-                4,
-            ),
-            (L::Rgba, OL::Rgba, Some(A::Straight), Some(OA::Straight), 4),
-            (
-                L::Rgba,
-                OL::Rgba,
-                Some(A::Premultiplied),
+                A::Premultiplied,
                 Some(OA::Premultiplied),
                 4,
             ),
-            (L::Rgba, OL::Rgba, Some(A::Opaque), Some(OA::Opaque), 4),
-            (L::Gray, OL::Gray, None, None, 1),
+            (O::Rgba, OL::Rgba, A::Opaque, Some(OA::Opaque), 4),
+            (O::Gray, OL::Gray, A::None, None, 1),
             (
-                L::GrayAlpha,
+                O::GrayAlpha,
                 OL::GrayAlpha,
-                Some(A::Straight),
+                A::Straight,
                 Some(OA::Straight),
                 2,
             ),
@@ -192,17 +195,32 @@ mod tests {
                     for (primary, old_primary) in primaries {
                         for (layout, old_layout, alpha, old_alpha, channels) in layouts {
                             cases += 1;
-                            let current =
-                                D::new(depth, layout, alpha, transfer).with_primaries(primary);
-                            // The pinned legacy converter panics on one-pixel HDR gray
-                            // rows. Use the equivalent replicated-RGB source as that
-                            // domain's independent reference; never skip its coverage.
-                            let gray = matches!(layout, L::Gray | L::GrayAlpha);
-                            // The old linear wide-gamut RGBA plan also panics: its matrix
-                            // still expects four lanes after DropAlpha. Its stored RGB
-                            // samples supply the independent reference for that domain.
+                            let gray = matches!(layout, O::Gray | O::GrayAlpha);
+                            // Gray in zenpixels 0.6 does not carry RGB primaries; keep
+                            // primary == Bt709/Unknown for gray, matching RGB primaries
+                            // only on non-gray or testing Gray on Bt709/Unknown.
+                            if gray && !matches!(primary, P::Bt709 | P::Unknown) {
+                                continue;
+                            }
+                            let color = if gray {
+                                ColorSpace::Gray {
+                                    transfer,
+                                    range: SignalRange::Full,
+                                    alpha,
+                                    diffuse_white: None,
+                                }
+                            } else {
+                                ColorSpace::Rgb {
+                                    primaries: primary,
+                                    transfer,
+                                    range: SignalRange::Full,
+                                    alpha,
+                                    diffuse_white: None,
+                                }
+                            };
+                            let current = F::new(SampleLayout::new(depth, layout), color).unwrap();
                             let wide_alpha = linear
-                                && alpha.is_some()
+                                && old_alpha.is_some()
                                 && matches!(primary, P::Bt2020 | P::DisplayP3 | P::AdobeRgb);
                             let reference_alpha = if wide_alpha { None } else { old_alpha };
                             let reference_layout = if wide_alpha {
@@ -226,10 +244,10 @@ mod tests {
                             };
                             let mut reference = OldConverter::new(previous, target);
                             let mut actual = if linear {
-                                LinearAnalysisConverter::new(current, width)
+                                LinearAnalysisConverter::new(&current, width)
                                     .map(|c| Actual::Linear(Box::new(c)))
                             } else {
-                                HdrAnalysisConverter::new(current, width)
+                                HdrAnalysisConverter::new(&current, width)
                                     .map(|c| Actual::Hdr(Box::new(c)))
                             };
                             let label = format!(
@@ -243,7 +261,7 @@ mod tests {
                                     for y in 0..2 {
                                         for x in 0..width as usize {
                                             for channel in 0..channels {
-                                                let code = if alpha.is_some()
+                                                let code = if old_alpha.is_some()
                                                     && channel == channels - 1
                                                 {
                                                     ((x * 257 + y * 32767) & 0xffff) as u16
@@ -256,8 +274,6 @@ mod tests {
                                                 if depth == C::U8 {
                                                     input[at] = (code >> 8) as u8;
                                                 } else if depth == C::F16 {
-                                                    // All nonnegative half bit patterns through 1.0,
-                                                    // including subnormals; no encoder is the oracle.
                                                     let half =
                                                         ((u32::from(code) * 0x3c00) / 65535) as u16;
                                                     input[at..at + 2]
@@ -319,23 +335,21 @@ mod tests {
                                             matched_rows += 1;
                                         } else {
                                             differing_rows += 1;
-                                            {
-                                                let at = got
-                                                    .iter()
-                                                    .zip(&expected)
-                                                    .position(|(a, b)| a != b)
-                                                    .unwrap();
-                                                failures.push(format!(
-                                                    "{label} row={y} byte={at} new={} old={}",
-                                                    got[at], expected[at]
-                                                ));
-                                                if failures.len() == 1 {
-                                                    println!(
-                                                        "HDR_DIAGNOSTIC_OLD_PLAN {:?}",
-                                                        reference.plan()
-                                                    );
-                                                    println!("HDR_DIAGNOSTIC_NEW_PLANS {actual:?}");
-                                                }
+                                            let at = got
+                                                .iter()
+                                                .zip(&expected)
+                                                .position(|(a, b)| a != b)
+                                                .unwrap();
+                                            failures.push(format!(
+                                                "{label} row={y} byte={at} new={} old={}",
+                                                got[at], expected[at]
+                                            ));
+                                            if failures.len() == 1 {
+                                                println!(
+                                                    "HDR_DIAGNOSTIC_OLD_PLAN {:?}",
+                                                    reference.plan()
+                                                );
+                                                println!("HDR_DIAGNOSTIC_NEW_PLANS {actual:?}");
                                             }
                                         }
                                     }

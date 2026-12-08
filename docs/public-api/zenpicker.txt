@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenpicker.txt 131 lines (supported surface) | zenpicker.features.txt 0 added (features: api,std) | zenpicker.internal.txt 11 lines (11 hidden + 0 excluded-feature)
+# files: zenpicker.txt 133 lines (supported surface) | zenpicker.features.txt 0 added (features: api,std) | zenpicker.internal.txt 11 lines (11 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -17,7 +17,7 @@
 #   inherent methods                           41
 #   struct fields                               9
 #   enum variants                              25
-#   trait roster entries (type × trait)        60
+#   trait roster entries (type × trait)        90
 #   auto-trait-complete types                  15
 #
 # per-module pub lines:
@@ -143,21 +143,23 @@ pub fn content_capability(&zenanalyze_api::Offer<'_>) -> AllowedFamilies
 pub fn default_route(&zenanalyze_api::Offer<'_>, QualityTarget, &[CodecFamily], zenpredict::encode_strategy::EncodeMode, core::option::Option<u32>, &[u32; 6]) -> core::result::Result<core::option::Option<RouteDecision>, MetaPickerError>
 pub fn family_rule(&zenanalyze_api::Offer<'_>, QualityTarget, AllowedFamilies, zenpredict::encode_strategy::EncodeMode, core::option::Option<u32>, &[u32; 6]) -> core::option::Option<CodecFamily>
 
-## trait impls (13 types)
+## trait impls (15 types)
 
-AllowedFamilies: Clone, Copy, Debug, Eq, PartialEq
-CellContract: Clone, Debug, Eq, PartialEq
-CellMode: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd
-CellPrediction<'c>: Clone, Debug, PartialEq
-CodecFamily: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd
-FallbackReason: Clone, Debug, Display, Eq, PartialEq
-FamilyModeCell: Clone, Debug, Eq, PartialEq
-FeatureMismatch: Clone, Debug, Eq, PartialEq
-MetaPickerError: Debug, Display, Error
-QualityTarget: Clone, Copy, Debug, PartialEq
-RouteDecision: Clone, Debug, PartialEq
-RouteSource: Clone, Debug, Eq, PartialEq
-RouterKind: Clone, Copy, Debug, Eq, PartialEq
+AllowedFamilies: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+CellContract: Clone, Debug, Eq, Forget, Move, PartialEq
+CellMode: Clone, Copy, Debug, Eq, Forget, Hash, Move, Ord, PartialEq, PartialOrd
+CellPicker: Forget, Move
+CellPrediction<'c>: Clone, Debug, Forget, Move, PartialEq
+CodecFamily: Clone, Copy, Debug, Eq, Forget, Hash, Move, Ord, PartialEq, PartialOrd
+FallbackReason: Clone, Debug, Display, Eq, Forget, Move, PartialEq
+FamilyModeCell: Clone, Debug, Eq, Forget, Move, PartialEq
+FeatureMismatch: Clone, Debug, Eq, Forget, Move, PartialEq
+MetaPicker<'b>: Forget, Move
+MetaPickerError: Debug, Display, Error, Forget, Move
+QualityTarget: Clone, Copy, Debug, Forget, Move, PartialEq
+RouteDecision: Clone, Debug, Forget, Move, PartialEq
+RouteSource: Clone, Debug, Eq, Forget, Move, PartialEq
+RouterKind: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
 
 ## auto traits
 

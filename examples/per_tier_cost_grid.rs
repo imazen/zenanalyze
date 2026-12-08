@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use zenanalyze::analyze_features;
 use zenanalyze::feature::{AnalysisFeature as AF, AnalysisQuery, FeatureSet};
 use zenbench::prelude::*;
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 
 const SIZES: [u32; 5] = [64, 256, 1024, 2048, 4096];
 const N_CROPS: usize = 4;
@@ -125,12 +125,12 @@ fn main() {
                     let q = AnalysisQuery::new(*set);
                     let stride = (side * 3) as usize;
                     let run = || {
-                        let s = PixelSlice::new(
+                        let s = PixelView::new(
                             black_box(&crop.bytes[..]),
                             side,
                             side,
                             stride,
-                            PixelDescriptor::RGB8_SRGB,
+                            &zenpixels::formats::RGB8_SRGB,
                         )
                         .unwrap();
                         black_box(analyze_features(s, &q)).unwrap()
@@ -174,12 +174,12 @@ fn main() {
                         let label = format!("{name}/c{}", crop.idx);
                         g.bench(label, move |b| {
                             b.iter(|| {
-                                let s = PixelSlice::new(
+                                let s = PixelView::new(
                                     black_box(buf),
                                     side,
                                     side,
                                     stride,
-                                    PixelDescriptor::RGB8_SRGB,
+                                    &zenpixels::formats::RGB8_SRGB,
                                 )
                                 .unwrap();
                                 black_box(analyze_features(s, &q))

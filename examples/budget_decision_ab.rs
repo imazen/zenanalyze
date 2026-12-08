@@ -70,7 +70,7 @@ use zenanalyze::feature::{
 };
 use zenanalyze::versioning::feature_version_hash;
 use zenanalyze_api::{NamedFeature, Offer, OwnedFeatureResult, Provenance, Value};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 use zenpredict::{
     AllowedMask, EncodeMode, Model, Predictor, ScoreTransform, argmin_masked_in_range,
 };
@@ -91,12 +91,12 @@ fn targets() -> Vec<f32> {
 
 fn analyze(buf: &[u8], side: u32, pb: usize, hf: usize) -> AnalysisResults {
     let iq = AnalysisQuery::__internal_with_overrides(FeatureSet::SUPPORTED, pb, hf);
-    let slice = PixelSlice::new(
+    let slice = PixelView::new(
         buf,
         side,
         side,
         side as usize * 3,
-        PixelDescriptor::RGB8_SRGB,
+        &zenpixels::formats::RGB8_SRGB,
     )
     .unwrap();
     zenanalyze::__analyze_internal(slice, &iq).expect("analysis")
