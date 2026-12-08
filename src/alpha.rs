@@ -171,7 +171,7 @@ fn finalize_alpha_histogram(histogram: &[u32; 256], total: u32) -> AlphaStats {
 /// straight alpha. Short-circuits in O(1) when `attached_claims().all_opaque`.
 pub(crate) fn scan_alpha(view: &PixelView<'_>, pixel_budget: usize) -> AlphaStats {
     let format = view.format();
-    if format.color().alpha() != AlphaMode::Straight {
+    if format.alpha() != AlphaMode::Straight {
         return AlphaStats::default();
     }
     let layout = format.layout();

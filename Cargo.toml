@@ -275,8 +275,8 @@ required-features = ["api"]
 
 # Unpublished sibling qualification: one pixel type identity across consumers.
 [patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "9275ef19827c371ac3829101a344abd069b038dc" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "9275ef19827c371ac3829101a344abd069b038dc" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "52d4042aa341d08cd59bdefe504f350493092282" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "52d4042aa341d08cd59bdefe504f350493092282" }
 
 # The example-only resampler shares the same pixel type identity.
-zenresize = { git = "https://github.com/imazen/zenresize", rev = "f05350a249c4d8bd52c9660cc5611da47334f9ef" }
+zenresize = { git = "https://github.com/imazen/zenresize", rev = "654f15bcb84ce5997b8ba2cb6c130d43fabff17d" }

@@ -15,12 +15,15 @@
 use archmage::{incant, magetypes};
 #[cfg(test)]
 use linear_srgb::default as tf;
+#[cfg(test)]
+use zenpixels::{AlphaMode, PixelFormat};
 use zenpixels::{
-    AlphaMode, BitPacking, ChannelOrder, ChromaSiting, ColorSpace, PixelFormat, PixelView,
-    PixelViewMut, PlanarView, PlaneRole, PlaneView, Primaries, SampleLayout, SampleType,
-    SignalRange, Transfer,
+    BitPacking, ChannelOrder, ChromaSiting, ColorSpace, PixelView, PixelViewMut, PlanarView,
+    PlaneRole, PlaneView, Primaries, SampleLayout, SampleType, SignalRange, Transfer,
 };
-use zenpixels_convert::{PlanarReconstructionOptions, reconstruct_planar_into};
+use zenpixels_convert::{
+    PlanarReconstructionOptions, reconstruct_planar_rows_into, reconstructed_planar_format,
+};
 
 use crate::alpha::f16_to_f32;
 
@@ -254,51 +257,15 @@ fn is_hdr_capable_tf(tf_kind: Transfer) -> bool {
 /// sample respecting `BitPacking`.
 #[inline(always)]
 fn extract_int_code(sample: SampleType, packing: BitPacking, bytes: &[u8]) -> (u32, u8) {
-    match sample {
-        SampleType::U8 => {
-            let raw = u32::from(bytes[0]);
-            match packing {
-                BitPacking::Full => (raw, 8),
-                BitPacking::Lsb { bits } => {
-                    let b = bits.get().min(8);
-                    let mask = (1u32 << b) - 1;
-                    (raw & mask, b)
-                }
-                BitPacking::Msb { bits } => {
-                    let b = bits.get().min(8);
-                    (raw >> (8 - b), b)
-                }
-                BitPacking::Shifted { bits, shift } => {
-                    let b = bits.get().min(8);
-                    let mask = (1u32 << b) - 1;
-                    ((raw >> shift.get()) & mask, b)
-                }
-                _ => (raw, 8),
-            }
-        }
-        SampleType::U16 => {
-            let raw = u32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
-            match packing {
-                BitPacking::Full => (raw, 16),
-                BitPacking::Lsb { bits } => {
-                    let b = bits.get().min(16);
-                    let mask = if b == 16 { 0xFFFF } else { (1u32 << b) - 1 };
-                    (raw & mask, b)
-                }
-                BitPacking::Msb { bits } => {
-                    let b = bits.get().min(16);
-                    (raw >> (16 - b), b)
-                }
-                BitPacking::Shifted { bits, shift } => {
-                    let b = bits.get().min(16);
-                    let mask = if b == 16 { 0xFFFF } else { (1u32 << b) - 1 };
-                    ((raw >> shift.get()) & mask, b)
-                }
-                _ => (raw, 16),
-            }
-        }
-        _ => (0, 8),
-    }
+    let raw = match sample {
+        SampleType::U8 => u32::from(bytes[0]),
+        SampleType::U16 => u32::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+        _ => return (0, 8),
+    };
+    (
+        packing.extract_code(sample, 0, raw),
+        packing.code_bits(sample),
+    )
 }
 
 /// Normalize an unsigned `bits`-wide integer code to `[0, 1]` respecting
@@ -947,78 +914,13 @@ pub(crate) fn scan_depth_planar(planar: &PlanarView<'_>, pixel_budget: usize) ->
     } else {
         SampleLayout::RGBF32
     };
-    let dst_alpha = if has_alpha {
-        match planar.effective_alpha() {
-            Some(AlphaMode::Premultiplied) => AlphaMode::Premultiplied,
-            Some(AlphaMode::Opaque) => AlphaMode::Opaque,
-            _ => AlphaMode::Straight,
-        }
-    } else {
-        AlphaMode::None
-    };
-
-    let dst_color = match color {
-        ColorSpace::Rgb {
-            primaries,
-            transfer,
-            diffuse_white,
-            ..
-        } => ColorSpace::Rgb {
-            primaries: *primaries,
-            transfer: *transfer,
-            range: SignalRange::Full,
-            alpha: dst_alpha,
-            diffuse_white: *diffuse_white,
-        },
-        ColorSpace::RgbCustom {
-            primaries,
-            transfer,
-            diffuse_white,
-            ..
-        } => ColorSpace::rgb_custom(
-            **primaries,
-            *transfer,
-            SignalRange::Full,
-            dst_alpha,
-            *diffuse_white,
-        ),
-        ColorSpace::Gray {
-            transfer,
-            diffuse_white,
-            ..
-        } => ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: *transfer,
-            range: SignalRange::Full,
-            alpha: dst_alpha,
-            diffuse_white: *diffuse_white,
-        },
-        _ => ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: tf_kind,
-            range: SignalRange::Full,
-            alpha: dst_alpha,
-            diffuse_white: color.diffuse_white(),
-        },
-    };
-    let Ok(dst_fmt) = PixelFormat::new(dst_layout, dst_color) else {
+    let Ok(dst_fmt) = reconstructed_planar_format(planar, dst_layout) else {
         return DepthStats::default();
     };
 
-    let max_vy = planar
-        .planes()
-        .iter()
-        .map(|p| u32::from(p.format().subsampling_divisors().1))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let halo = if max_vy > 1 { max_vy } else { 0 };
-    let band_rows = 16u32.div_ceil(max_vy) * max_vy;
-
     let recon_bpp = dst_layout.bytes_per_pixel();
     let recon_stride = width * recon_bpp;
-    let max_sub_rows = (band_rows + 2 * halo) as usize;
-    let mut recon_buf = vec![0u8; max_sub_rows * recon_stride];
+    let mut recon_row = vec![0u8; recon_stride];
     let opts =
         PlanarReconstructionOptions::bilinear().with_unknown_siting_fallback(ChromaSiting::Left);
 
@@ -1031,42 +933,18 @@ pub(crate) fn scan_depth_planar(planar: &PlanarView<'_>, pixel_budget: usize) ->
     let mut acc = HdrDepthAccumulator::new(color, tf_kind, nch, width);
     let mut lin_buf: Vec<f32> = Vec::with_capacity(width * nch);
 
-    let mut cached_y0 = 0u32;
-    let mut cached_y1 = 0u32;
-    let mut cached_sub_y0 = 0u32;
-
     let mut y = 0usize;
     while y < height {
         let yu = y as u32;
-        if yu < cached_y0 || yu >= cached_y1 {
-            let b0 = (yu / band_rows) * band_rows;
-            let b1 = (b0 + band_rows).min(height as u32);
-            let sub_y0 = b0.saturating_sub(halo);
-            let sub_y1 = (b1 + halo).min(height as u32);
-            let sub_h = sub_y1 - sub_y0;
-            let Ok(sub_view) = planar.sub_rows(sub_y0, sub_h) else {
-                break;
-            };
-            let need = (sub_h as usize) * recon_stride;
-            let Ok(mut dst_mut) = PixelViewMut::new(
-                &mut recon_buf[..need],
-                planar.width(),
-                sub_h,
-                recon_stride,
-                &dst_fmt,
-            ) else {
-                break;
-            };
-            if reconstruct_planar_into(&sub_view, &mut dst_mut, &opts).is_err() {
-                break;
-            }
-            cached_y0 = b0;
-            cached_y1 = b1;
-            cached_sub_y0 = sub_y0;
+        let Ok(mut dst_mut) =
+            PixelViewMut::new(&mut recon_row, planar.width(), 1, recon_stride, &dst_fmt)
+        else {
+            break;
+        };
+        if reconstruct_planar_rows_into(planar, yu, &mut dst_mut, &opts).is_err() {
+            break;
         }
-
-        let local_row = (yu - cached_sub_y0) as usize;
-        let row = &recon_buf[local_row * recon_stride..(local_row + 1) * recon_stride];
+        let row = &recon_row[..];
 
         lin_buf.clear();
         let mut x = 0usize;

@@ -18,11 +18,12 @@ use core::ops::Range;
 use archmage::autoversion;
 use linear_srgb::precise::linear_to_srgb_extended;
 use zenpixels::{
-    AlphaMode, ChannelOrder, ChromaSiting, ColorSpace, PixelFormat, PixelView, PixelViewMut,
-    PlanarView, PlaneRole, Primaries, SampleLayout, SampleType, SignalRange, Transfer,
+    ChannelOrder, ChromaSiting, ColorSpace, PixelFormat, PixelView, PixelViewMut, PlanarView,
+    PlaneRole, Primaries, SampleLayout, SampleType, SignalRange, Transfer,
 };
 use zenpixels_convert::{
-    Accelerators, ConvertPolicy, PlanarReconstructionOptions, RowPlan, reconstruct_planar_into,
+    Accelerators, ConvertPolicy, PlanarReconstructionOptions, RowPlan,
+    reconstruct_planar_rows_into, reconstructed_planar_format,
 };
 
 use crate::hdr_compat::{HdrAnalysisConverter, LinearAnalysisConverter};
@@ -109,22 +110,20 @@ enum PlanarPost {
     },
 }
 
-/// Reusable haloed band cache for [`PlanarView`] streaming.
+/// Reusable adaptive row-window cache for [`PlanarView`] streaming.
 struct PlanarBandCache<'a> {
     planar: &'a PlanarView<'a>,
     band_rows: u32,
-    halo: u32,
     cached_y0: u32,
     cached_y1: u32,
-    cached_sub_y0: u32,
     options: PlanarReconstructionOptions,
     recon_format: PixelFormat,
     recon_stride: usize,
     recon_buf: Vec<u8>,
-    /// Interior `band_rows * width * 3` RGB8 buffer (used for `StripRgba8` and `Hdr`;
+    /// Cached `band_rows * width * 3` RGB8 buffer (used for `StripRgba8` and `Hdr`;
     /// empty for `DirectRgb8` and `Linear`).
     rgb8_band: Vec<u8>,
-    /// Interior `band_rows * width * 12` RGBF32_LINEAR buffer (used for `Linear` only).
+    /// Cached `band_rows * width * 12` RGBF32_LINEAR buffer (used for `Linear` only).
     lin_band: Vec<u8>,
     post: PlanarPost,
 }
@@ -146,24 +145,15 @@ impl<'a> PlanarBandCache<'a> {
             (false, true) => SampleLayout::RGBA8,
             (false, false) => SampleLayout::RGB8,
         };
-        let recon_format = derive_planar_recon_format(planar, recon_layout)?;
+        let recon_format = reconstructed_planar_format(planar, recon_layout)
+            .map_err(|e| format!("Invalid planar reconstruction format: {e:?}"))?;
         let recon_bpp = recon_layout.bytes_per_pixel();
         let recon_stride = width_usize
             .checked_mul(recon_bpp)
             .ok_or_else(|| "planar band row stride overflow".to_string())?;
 
-        let max_vy = planar
-            .planes()
-            .iter()
-            .map(|p| u32::from(p.format().subsampling_divisors().1))
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let halo = if max_vy > 1 { max_vy } else { 0 };
-        let band_rows = BAND_ROWS_TARGET.div_ceil(max_vy) * max_vy;
-
-        let max_sub_rows = (band_rows + 2 * halo) as usize;
-        let recon_bytes = max_sub_rows
+        let band_rows = BAND_ROWS_TARGET;
+        let recon_bytes = (band_rows as usize)
             .checked_mul(recon_stride)
             .ok_or_else(|| "planar band buffer size overflow".to_string())?;
         let mut recon_buf = Vec::new();
@@ -219,34 +209,27 @@ impl<'a> PlanarBandCache<'a> {
             (PlanarPost::DirectRgb8, Vec::new(), Vec::new())
         };
 
-        // Validate the planar view up front on a 1-row slice so unsupported
-        // layouts / missing color tags fail cleanly at `RowStream::from_planar`
-        // instead of panicking on the first `borrow_row` call.
+        // Validate the planar view up front on row 0 so unsupported layouts /
+        // missing color tags fail cleanly at `RowStream::from_planar` instead of
+        // panicking on the first `borrow_row` call.
         if planar.width() > 0 && planar.height() > 0 {
-            let probe_h = (1 + halo).min(planar.height());
-            let probe_sub = planar
-                .sub_rows(0, probe_h)
-                .map_err(|e| format!("planar sub_rows validation failed: {e:?}"))?;
-            let need = (probe_h as usize) * recon_stride;
             let mut probe_dst = PixelViewMut::new(
-                &mut recon_buf[..need],
+                &mut recon_buf[..recon_stride],
                 width,
-                probe_h,
+                1,
                 recon_stride,
                 &recon_format,
             )
             .map_err(|e| format!("planar destination view creation failed: {e:?}"))?;
-            reconstruct_planar_into(&probe_sub, &mut probe_dst, &options)
+            reconstruct_planar_rows_into(planar, 0, &mut probe_dst, &options)
                 .map_err(|e| format!("planar reconstruction failed: {e:?}"))?;
         }
 
         Ok(Self {
             planar,
             band_rows,
-            halo,
             cached_y0: 0,
             cached_y1: 0,
-            cached_sub_y0: 0,
             options,
             recon_format,
             recon_stride,
@@ -257,45 +240,36 @@ impl<'a> PlanarBandCache<'a> {
         })
     }
 
-    /// Ensure the band covering luma row `y` is materialized in cache.
+    /// Ensure the row window covering luma row `y` is materialized in cache.
     fn ensure_band(&mut self, y: u32) {
         if y >= self.cached_y0 && y < self.cached_y1 {
             return;
         }
         let width = self.planar.width();
         let height = self.planar.height();
-        let unit = self.halo.max(1);
-        let b0 = (y / unit) * unit;
-        // Adaptive band height: sequential continuations (`b0 == self.cached_y1`
-        // after an active band) reconstruct a full `band_rows` (16-row) band to
-        // amortize the vertical chroma halo, while strided / random-access jumps
-        // (Tier 1 sparse stripes, Palette, Tier 3 DCT blocks) reconstruct only
-        // `unit` (`max_vy`, 1-2 rows) so unused rows are never reconstructed.
+        let b0 = y;
+        // Adaptive window height: sequential continuations (`b0 == self.cached_y1`
+        // after an active window) reconstruct `band_rows` (16 rows) at once, while
+        // strided / random-access jumps (Tier 1 sparse stripes, Palette, Tier 3 DCT
+        // blocks) reconstruct only 1 row directly via `reconstruct_planar_rows_into`.
         let sequential = self.cached_y1 > self.cached_y0 && b0 == self.cached_y1;
-        let span = if sequential { self.band_rows } else { unit };
+        let span = if sequential { self.band_rows } else { 1 };
         let b1 = (b0 + span).min(height);
-        let sub_y0 = b0.saturating_sub(self.halo);
-        let sub_y1 = (b1 + self.halo).min(height);
-        let sub_h = sub_y1 - sub_y0;
+        let rows = b1 - b0;
 
-        let sub_view = self
-            .planar
-            .sub_rows(sub_y0, sub_h)
-            .expect("valid planar band sub_rows");
-        let need = (sub_h as usize) * self.recon_stride;
+        let need = (rows as usize) * self.recon_stride;
         let mut dst_mut = PixelViewMut::new(
             &mut self.recon_buf[..need],
             width,
-            sub_h,
+            rows,
             self.recon_stride,
             &self.recon_format,
         )
         .expect("valid planar band dst");
-        reconstruct_planar_into(&sub_view, &mut dst_mut, &self.options)
+        reconstruct_planar_rows_into(self.planar, b0, &mut dst_mut, &self.options)
             .expect("planar band reconstruction");
 
-        let interior_start = (b0 - sub_y0) as usize;
-        let interior_rows = (b1 - b0) as usize;
+        let interior_rows = rows as usize;
         let rgb_row_len = (width as usize) * 3;
         let lin_row_len = (width as usize) * 12;
 
@@ -304,7 +278,7 @@ impl<'a> PlanarBandCache<'a> {
             PlanarPost::StripRgba8 => {
                 let rgba_len = (width as usize) * 4;
                 for i in 0..interior_rows {
-                    let src_off = (interior_start + i) * self.recon_stride;
+                    let src_off = i * self.recon_stride;
                     let dst_off = i * rgb_row_len;
                     garb::bytes::rgba_to_rgb(
                         &self.recon_buf[src_off..src_off + rgba_len],
@@ -315,7 +289,7 @@ impl<'a> PlanarBandCache<'a> {
             }
             PlanarPost::Hdr(converter) => {
                 for i in 0..interior_rows {
-                    let src_off = (interior_start + i) * self.recon_stride;
+                    let src_off = i * self.recon_stride;
                     let dst_off = i * rgb_row_len;
                     converter.convert_row(
                         &self.recon_buf[src_off..src_off + self.recon_stride],
@@ -326,7 +300,7 @@ impl<'a> PlanarBandCache<'a> {
             }
             PlanarPost::Linear { converter, .. } => {
                 for i in 0..interior_rows {
-                    let src_off = (interior_start + i) * self.recon_stride;
+                    let src_off = i * self.recon_stride;
                     let dst_off = i * lin_row_len;
                     converter.convert_row(
                         &self.recon_buf[src_off..src_off + self.recon_stride],
@@ -339,7 +313,6 @@ impl<'a> PlanarBandCache<'a> {
 
         self.cached_y0 = b0;
         self.cached_y1 = b1;
-        self.cached_sub_y0 = sub_y0;
     }
 
     fn fetch_rgb8(&mut self, y: u32, dst: &mut [u8]) {
@@ -347,7 +320,7 @@ impl<'a> PlanarBandCache<'a> {
         let row_len = (self.planar.width() as usize) * 3;
         match &self.post {
             PlanarPost::DirectRgb8 => {
-                let off = ((y - self.cached_sub_y0) as usize) * self.recon_stride;
+                let off = ((y - self.cached_y0) as usize) * self.recon_stride;
                 dst[..row_len].copy_from_slice(&self.recon_buf[off..off + row_len]);
             }
             PlanarPost::StripRgba8 | PlanarPost::Hdr(_) => {
@@ -372,7 +345,7 @@ impl<'a> PlanarBandCache<'a> {
         let row_len = (self.planar.width() as usize) * 3;
         match &self.post {
             PlanarPost::DirectRgb8 => {
-                let off = ((y - self.cached_sub_y0) as usize) * self.recon_stride;
+                let off = ((y - self.cached_y0) as usize) * self.recon_stride;
                 for (d, &b) in dst[..row_len]
                     .iter_mut()
                     .zip(&self.recon_buf[off..off + row_len])
@@ -407,7 +380,7 @@ impl<'a> PlanarBandCache<'a> {
         let row_len = (self.planar.width() as usize) * 3;
         match &self.post {
             PlanarPost::DirectRgb8 => {
-                let off = ((y - self.cached_sub_y0) as usize) * self.recon_stride;
+                let off = ((y - self.cached_y0) as usize) * self.recon_stride;
                 &self.recon_buf[off..off + row_len]
             }
             PlanarPost::StripRgba8 | PlanarPost::Hdr(_) => {
@@ -427,91 +400,6 @@ impl<'a> PlanarBandCache<'a> {
             }
         }
     }
-}
-
-/// Derive the full-range destination [`PixelFormat`] that `reconstruct_planar_into`
-/// expects for `planar` reconstructed into `dst_layout`.
-pub(crate) fn derive_planar_recon_format(
-    planar: &PlanarView<'_>,
-    dst_layout: SampleLayout,
-) -> Result<PixelFormat, String> {
-    let has_alpha = planar.plane_by_role(PlaneRole::Alpha).is_some();
-    let dst_alpha = if dst_layout.order().has_padding_slot() {
-        AlphaMode::Undefined
-    } else if dst_layout.order().has_alpha_slot() {
-        if has_alpha {
-            match planar.effective_alpha() {
-                Some(AlphaMode::Premultiplied) => AlphaMode::Premultiplied,
-                Some(AlphaMode::Opaque) => AlphaMode::Opaque,
-                _ => AlphaMode::Straight,
-            }
-        } else {
-            AlphaMode::Opaque
-        }
-    } else {
-        AlphaMode::None
-    };
-
-    let color = planar.color().ok_or_else(|| {
-        "PlanarView has no attached ColorSpace (call with_color before analyzing)".to_string()
-    })?;
-    let is_gray_dst = dst_layout.order().is_gray_family();
-
-    let dst_color = match color {
-        ColorSpace::Gray {
-            transfer,
-            diffuse_white,
-            ..
-        } if is_gray_dst => ColorSpace::Gray {
-            transfer: *transfer,
-            range: SignalRange::Full,
-            alpha: dst_alpha,
-            diffuse_white: *diffuse_white,
-        },
-        ColorSpace::Gray {
-            transfer,
-            diffuse_white,
-            ..
-        } => ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: *transfer,
-            range: SignalRange::Full,
-            alpha: dst_alpha,
-            diffuse_white: *diffuse_white,
-        },
-        ColorSpace::Rgb {
-            primaries,
-            transfer,
-            diffuse_white,
-            ..
-        } => ColorSpace::Rgb {
-            primaries: *primaries,
-            transfer: *transfer,
-            range: SignalRange::Full,
-            alpha: dst_alpha,
-            diffuse_white: *diffuse_white,
-        },
-        ColorSpace::RgbCustom {
-            primaries,
-            transfer,
-            diffuse_white,
-            ..
-        } => ColorSpace::rgb_custom(
-            **primaries,
-            *transfer,
-            SignalRange::Full,
-            dst_alpha,
-            *diffuse_white,
-        ),
-        other => {
-            return Err(format!(
-                "Unsupported PlanarView ColorSpace for analysis: {other:?}"
-            ));
-        }
-    };
-
-    PixelFormat::new(dst_layout, dst_color)
-        .map_err(|e| format!("Invalid planar reconstruction format: {e:?}"))
 }
 
 /// Pull RGB8 rows from any [`PixelView`] or [`PlanarView`].
