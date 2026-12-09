@@ -633,45 +633,23 @@ fn representative_planar_format(planar: &PlanarView<'_>) -> PixelFormat {
             transfer,
             diffuse_white,
             ..
-        }) if is_mono => ColorSpace::Gray {
-            transfer: *transfer,
-            range,
-            alpha,
-            diffuse_white: *diffuse_white,
-        },
+        }) if is_mono => ColorSpace::gray(*transfer, range, alpha, *diffuse_white),
         Some(ColorSpace::Gray {
             transfer,
             diffuse_white,
             ..
-        }) => ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: *transfer,
-            range,
-            alpha,
-            diffuse_white: *diffuse_white,
-        },
+        }) => ColorSpace::rgb(Primaries::Bt709, *transfer, range, alpha, *diffuse_white),
         Some(ColorSpace::Rgb {
             primaries,
             transfer,
             diffuse_white,
             ..
-        }) if !is_mono => ColorSpace::Rgb {
-            primaries: *primaries,
-            transfer: *transfer,
-            range,
-            alpha,
-            diffuse_white: *diffuse_white,
-        },
+        }) if !is_mono => ColorSpace::rgb(*primaries, *transfer, range, alpha, *diffuse_white),
         Some(ColorSpace::Rgb {
             transfer,
             diffuse_white,
             ..
-        }) => ColorSpace::Gray {
-            transfer: *transfer,
-            range,
-            alpha,
-            diffuse_white: *diffuse_white,
-        },
+        }) => ColorSpace::gray(*transfer, range, alpha, *diffuse_white),
         Some(ColorSpace::RgbCustom {
             primaries,
             transfer,
@@ -680,19 +658,8 @@ fn representative_planar_format(planar: &PlanarView<'_>) -> PixelFormat {
         }) if !is_mono => {
             ColorSpace::rgb_custom(**primaries, *transfer, range, alpha, *diffuse_white)
         }
-        _ if is_mono => ColorSpace::Gray {
-            transfer: Transfer::Srgb,
-            range,
-            alpha,
-            diffuse_white: None,
-        },
-        _ => ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: Transfer::Srgb,
-            range,
-            alpha,
-            diffuse_white: None,
-        },
+        _ if is_mono => ColorSpace::gray(Transfer::Srgb, range, alpha, None),
+        _ => ColorSpace::rgb(Primaries::Bt709, Transfer::Srgb, range, alpha, None),
     };
 
     PixelFormat::new(layout, color).unwrap_or(PixelFormat::RGB8_SRGB)
@@ -1912,13 +1879,13 @@ mod feature_vector_tests {
         };
         let hdr_desc = PixelFormat::new(
             SampleLayout::RGB16,
-            ColorSpace::Rgb {
-                primaries: Primaries::Bt709,
-                transfer: Transfer::Pq,
-                range: SignalRange::Full,
-                alpha: AlphaMode::None,
-                diffuse_white: None,
-            },
+            ColorSpace::rgb(
+                Primaries::Bt709,
+                Transfer::Pq,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ),
         )
         .unwrap();
         let mk_hdr = || PixelView::new(&pq_bytes, w, h, (w * 6) as usize, &hdr_desc).unwrap();

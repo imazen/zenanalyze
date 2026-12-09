@@ -413,11 +413,11 @@ fn hash_color_space(h: &mut Fnv1a, color: &zenpixels::ColorSpace) {
             h.write(dbg.as_bytes());
             h.write_u8(alpha_tag(*alpha));
         }
-        C::Oklab { alpha } => {
+        C::Oklab { alpha, .. } => {
             h.write_u8(5);
             h.write_u8(alpha_tag(*alpha));
         }
-        C::Perceptual { space, alpha } => {
+        C::Perceptual { space, alpha, .. } => {
             h.write_u8(6);
             let dbg = format!("{space:?}");
             h.write_u32(dbg.len() as u32);
@@ -428,6 +428,7 @@ fn hash_color_space(h: &mut Fnv1a, color: &zenpixels::ColorSpace) {
             inverted,
             alpha,
             icc,
+            ..
         } => {
             h.write_u8(7);
             h.write_u8(u8::from(*inverted));
@@ -445,6 +446,7 @@ fn hash_color_space(h: &mut Fnv1a, color: &zenpixels::ColorSpace) {
             color_channels,
             alpha,
             intent,
+            ..
         } => {
             h.write_u8(8);
             h.write_u8(*color_channels);
@@ -458,6 +460,7 @@ fn hash_color_space(h: &mut Fnv1a, color: &zenpixels::ColorSpace) {
         C::Untagged {
             total_channels,
             alpha,
+            ..
         } => {
             h.write_u8(9);
             h.write_u8(*total_channels);
@@ -758,13 +761,13 @@ mod tests {
             bytes,
             format: PixelFormat::new(
                 SampleLayout::RGB16,
-                ColorSpace::Rgb {
-                    primaries: Primaries::Bt709,
-                    transfer: Transfer::Pq,
-                    range: SignalRange::Full,
-                    alpha: AlphaMode::None,
-                    diffuse_white: None,
-                },
+                ColorSpace::rgb(
+                    Primaries::Bt709,
+                    Transfer::Pq,
+                    SignalRange::Full,
+                    AlphaMode::None,
+                    None,
+                ),
             )
             .unwrap(),
             rgb8_fast: false,
@@ -854,13 +857,13 @@ mod tests {
             bytes,
             format: PixelFormat::new(
                 SampleLayout::RGB16,
-                ColorSpace::Rgb {
+                ColorSpace::rgb(
                     primaries,
                     transfer,
-                    range: SignalRange::Full,
-                    alpha: AlphaMode::None,
-                    diffuse_white: None,
-                },
+                    SignalRange::Full,
+                    AlphaMode::None,
+                    None,
+                ),
             )
             .unwrap(),
             rgb8_fast: false,
@@ -1490,13 +1493,7 @@ mod tests {
             };
             let fmt = PixelFormat::new(
                 SampleLayout::RGB8,
-                ColorSpace::Rgb {
-                    primaries,
-                    transfer: tf,
-                    range: SignalRange::Full,
-                    alpha: AlphaMode::None,
-                    diffuse_white: None,
-                },
+                ColorSpace::rgb(primaries, tf, SignalRange::Full, AlphaMode::None, None),
             )
             .unwrap();
             let h = descriptor_hash_of(&fmt, None);
@@ -1522,13 +1519,7 @@ mod tests {
         for pr in primaries_list {
             let fmt = PixelFormat::new(
                 SampleLayout::RGB8,
-                ColorSpace::Rgb {
-                    primaries: pr,
-                    transfer: Transfer::Srgb,
-                    range: SignalRange::Full,
-                    alpha: AlphaMode::None,
-                    diffuse_white: None,
-                },
+                ColorSpace::rgb(pr, Transfer::Srgb, SignalRange::Full, AlphaMode::None, None),
             )
             .unwrap();
             let h = descriptor_hash_of(&fmt, None);

@@ -107,13 +107,13 @@ fn linear_light_flag_changes_variance_for_hdr_superwhite() {
     }
     let desc = PixelFormat::new(
         SampleLayout::RGB16,
-        ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: Transfer::Pq,
-            range: SignalRange::Full,
-            alpha: AlphaMode::None,
-            diffuse_white: None,
-        },
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
     )
     .unwrap();
     let var = |linear: bool| -> f32 {
@@ -161,13 +161,13 @@ fn linear_light_moves_all_tiers_on_hdr_superwhite() {
     }
     let desc = PixelFormat::new(
         SampleLayout::RGB16,
-        ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: Transfer::Pq,
-            range: SignalRange::Full,
-            alpha: AlphaMode::None,
-            diffuse_white: None,
-        },
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
     )
     .unwrap();
     let mk = || PixelView::new(&buf, w, h, (w * 6) as usize, &desc).unwrap();
@@ -243,13 +243,13 @@ fn honors_signaled_diffuse_white() {
     let pq_bytes: Vec<u8> = pq16.iter().flat_map(|&v| v.to_ne_bytes()).collect();
     let hdr_desc = PixelFormat::new(
         SampleLayout::RGB16,
-        ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: Transfer::Pq,
-            range: SignalRange::Full,
-            alpha: AlphaMode::None,
-            diffuse_white: None,
-        },
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
     )
     .unwrap();
 
@@ -291,13 +291,13 @@ fn fetch_f32_preserves_superwhite_where_u8_clips() {
     let bytes: Vec<u8> = (0..(w * h * 3)).flat_map(|_| pix16.to_ne_bytes()).collect();
     let desc = PixelFormat::new(
         SampleLayout::RGB16,
-        ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: Transfer::Pq,
-            range: SignalRange::Full,
-            alpha: AlphaMode::None,
-            diffuse_white: None,
-        },
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
     )
     .unwrap();
     let mk = || PixelView::new(&bytes, w, h, (w * 6) as usize, &desc).unwrap();
@@ -346,13 +346,13 @@ fn linear_light_variance_sees_superwhite_highlights() {
     };
     let desc = PixelFormat::new(
         SampleLayout::RGB16,
-        ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: Transfer::Pq,
-            range: SignalRange::Full,
-            alpha: AlphaMode::None,
-            diffuse_white: None,
-        },
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
     )
     .unwrap();
     let lin_var = |buf: &[u8]| -> f32 {
@@ -405,13 +405,13 @@ fn diffuse_white_clip_flattens_superwhite() {
     }
     let desc = PixelFormat::new(
         SampleLayout::RGB16,
-        ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: Transfer::Pq,
-            range: SignalRange::Full,
-            alpha: AlphaMode::None,
-            diffuse_white: None,
-        },
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
     )
     .unwrap();
     let var = |clip: bool| -> f32 {

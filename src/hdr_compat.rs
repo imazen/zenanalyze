@@ -220,13 +220,13 @@ fn rgb_format_with(
     let rgb_color = if let Some(cp) = color.custom_primaries() {
         ColorSpace::rgb_custom(*cp, transfer, range, AlphaMode::None, None)
     } else {
-        ColorSpace::Rgb {
-            primaries: row_plan_primaries(color),
+        ColorSpace::rgb(
+            row_plan_primaries(color),
             transfer,
             range,
-            alpha: AlphaMode::None,
-            diffuse_white: None,
-        }
+            AlphaMode::None,
+            None,
+        )
     };
     PixelFormat::new(layout, rgb_color).map_err(|e| format!("Invalid RGB format: {e:?}"))
 }
@@ -235,13 +235,13 @@ fn linear_rgb_format(color: &ColorSpace, transfer: Transfer) -> Result<PixelForm
     let rgb_color = if let Some(cp) = color.custom_primaries() {
         ColorSpace::rgb_custom(*cp, transfer, SignalRange::Full, AlphaMode::None, None)
     } else {
-        ColorSpace::Rgb {
-            primaries: row_plan_primaries(color),
+        ColorSpace::rgb(
+            row_plan_primaries(color),
             transfer,
-            range: SignalRange::Full,
-            alpha: AlphaMode::None,
-            diffuse_white: None,
-        }
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        )
     };
     PixelFormat::new(SampleLayout::RGBF32, rgb_color)
         .map_err(|e| format!("Invalid linear RGB format: {e:?}"))

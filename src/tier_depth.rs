@@ -1070,13 +1070,13 @@ mod tests {
         let (w, h) = (1024usize, 1024usize);
         let fmt = PixelFormat::new(
             SampleLayout::RGB16,
-            ColorSpace::Rgb {
-                primaries: Primaries::Bt709,
-                transfer: Transfer::Pq,
-                range: SignalRange::Full,
-                alpha: AlphaMode::None,
-                diffuse_white: None,
-            },
+            ColorSpace::rgb(
+                Primaries::Bt709,
+                Transfer::Pq,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ),
         )
         .unwrap();
         let mut buf = vec![0u8; w * h * 6];

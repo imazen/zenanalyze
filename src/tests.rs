@@ -1948,12 +1948,12 @@ fn alpha_works_on_graya16() {
     }
     let fmt = PixelFormat::new(
         zenpixels::SampleLayout::GRAYA16,
-        zenpixels::ColorSpace::Gray {
-            transfer: zenpixels::Transfer::Srgb,
-            range: zenpixels::SignalRange::Full,
-            alpha: zenpixels::AlphaMode::Straight,
-            diffuse_white: None,
-        },
+        zenpixels::ColorSpace::gray(
+            zenpixels::Transfer::Srgb,
+            zenpixels::SignalRange::Full,
+            zenpixels::AlphaMode::Straight,
+            None,
+        ),
     )
     .unwrap();
     let s = PixelView::new(&buf, w, h, (w * 4) as usize, &fmt).unwrap();
@@ -1990,12 +1990,12 @@ fn alpha_works_on_grayaf32() {
     }
     let fmt = PixelFormat::new(
         zenpixels::SampleLayout::GRAYAF32,
-        zenpixels::ColorSpace::Gray {
-            transfer: zenpixels::Transfer::Linear,
-            range: zenpixels::SignalRange::Full,
-            alpha: zenpixels::AlphaMode::Straight,
-            diffuse_white: None,
-        },
+        zenpixels::ColorSpace::gray(
+            zenpixels::Transfer::Linear,
+            zenpixels::SignalRange::Full,
+            zenpixels::AlphaMode::Straight,
+            None,
+        ),
     )
     .unwrap();
     let s = PixelView::new(&buf, w, h, (w * 8) as usize, &fmt).unwrap();
