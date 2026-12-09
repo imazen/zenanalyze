@@ -30,7 +30,7 @@
 
 use std::time::Instant;
 use zenanalyze::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 
 fn make_random(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
@@ -46,12 +46,12 @@ fn time_query(buf: &[u8], width: u32, height: u32, query: &AnalysisQuery, iters:
     let stride = (width as usize) * 3;
     // Warmup
     for _ in 0..3 {
-        let s = PixelSlice::new(buf, width, height, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+        let s = PixelView::new(buf, width, height, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
         let _ = zenanalyze::analyze_features(s, query).unwrap();
     }
     let t0 = Instant::now();
     for _ in 0..iters {
-        let s = PixelSlice::new(buf, width, height, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+        let s = PixelView::new(buf, width, height, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
         let _ = zenanalyze::analyze_features(s, query).unwrap();
     }
     let dt = t0.elapsed();

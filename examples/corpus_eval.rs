@@ -45,7 +45,7 @@ use image::ImageReader;
 use zenanalyze::feature::{
     AnalysisFeature, AnalysisQuery, AnalysisResults, FeatureSet, FeatureValue,
 };
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 
 // Hand-list every supported feature. Must match feature.rs table.
 fn all_features() -> Vec<AnalysisFeature> {
@@ -113,7 +113,7 @@ fn analyze_path(
     let (w, h) = (rgb.width(), rgb.height());
     let buf = rgb.as_raw();
     let stride = (w as usize) * 3;
-    let slice = PixelSlice::new(buf, w, h, stride, PixelDescriptor::RGB8_SRGB).ok()?;
+    let slice = PixelView::new(buf, w, h, stride, &zenpixels::formats::RGB8_SRGB).ok()?;
 
     let start = Instant::now();
     let r: AnalysisResults = zenanalyze::analyze_features(slice, query).ok()?;

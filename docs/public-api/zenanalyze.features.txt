@@ -9,15 +9,15 @@
 
 ## summary
 #
-#   free functions                              3
+#   free functions                              9
 #   enum variants                              16
 #
 # per-module pub lines:
-#   (root)                            2
+#   (root)                            8
 #   feature                          16
 #   versioning                        1
 
-## items (19 lines)
+## items (25 lines)
 
 pub feature::AnalysisFeature::EffectiveBitDepth = 38
 pub feature::AnalysisFeature::GamutCoverageP3 = 47
@@ -37,4 +37,10 @@ pub feature::AnalysisFeature::WideGamutFraction = 37
 pub feature::AnalysisFeature::WideGamutPeak = 36
 pub fn versioning::feature_qualified_names() -> alloc::vec::Vec<(&'static str, alloc::string::String)>
 pub fn extract_offer(&[u8], u32, u32, &feature::AnalysisQuery, u64) -> zenanalyze_api::OwnedOffer
+pub fn extract_offer_planar(&zenpixels::planar::PlanarView<'_>, &feature::AnalysisQuery) -> core::result::Result<zenanalyze_api::OwnedOffer, AnalyzeError>
+pub fn extract_offer_signal(zenpixels::groups::ImageSignalView<'_>, &feature::AnalysisQuery) -> core::result::Result<zenanalyze_api::OwnedOffer, AnalyzeError>
+pub fn extract_offer_view(zenpixels::pixel::view::PixelView<'_>, &feature::AnalysisQuery) -> core::result::Result<zenanalyze_api::OwnedOffer, AnalyzeError>
 pub fn offer_for_request(&[u8], u32, u32, &zenanalyze_api::Request<'_>) -> core::result::Result<zenanalyze_api::OwnedOffer, AnalyzeError>
+pub fn offer_for_request_planar(&zenpixels::planar::PlanarView<'_>, &zenanalyze_api::Request<'_>) -> core::result::Result<zenanalyze_api::OwnedOffer, AnalyzeError>
+pub fn offer_for_request_signal(zenpixels::groups::ImageSignalView<'_>, &zenanalyze_api::Request<'_>) -> core::result::Result<zenanalyze_api::OwnedOffer, AnalyzeError>
+pub fn offer_for_request_view(zenpixels::pixel::view::PixelView<'_>, &zenanalyze_api::Request<'_>) -> core::result::Result<zenanalyze_api::OwnedOffer, AnalyzeError>

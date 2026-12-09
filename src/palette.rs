@@ -154,7 +154,8 @@ pub(crate) fn scan_palette(stream: &mut RowStream<'_>, want_grayscale: bool) -> 
     // ~10 ns lookup `height` times and the wins from chunks-of-24
     // never amortized. Pulling the row loop in lets v3/v4 autovec the
     // index batch *and* the final reduction in the same code generation.
-    let (distinct, non_grayscale) = scan_and_count(stream, &mut flags, want_grayscale);
+    let track_grayscale = want_grayscale && !stream.is_known_grayscale();
+    let (distinct, non_grayscale) = scan_and_count(stream, &mut flags, track_grayscale);
     PaletteStats {
         distinct,
         palette_log2_size: palette_log2_size_from_count(distinct),

@@ -83,7 +83,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use zenanalyze::feature::{AnalysisQuery, FeatureSet};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 
 #[path = "common/mod.rs"]
 mod common;
@@ -140,7 +140,7 @@ fn emit_cell(
             continue;
         }
         let iq = AnalysisQuery::__internal_with_overrides(FeatureSet::SUPPORTED, *pb, *hf);
-        let slice = PixelSlice::new(buf, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+        let slice = PixelView::new(buf, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
         let res = zenanalyze::__analyze_internal(slice, &iq)
             .unwrap_or_else(|e| panic!("{class} {side} crop{crop} arm {arm}: {e:?}"));
         for f in FeatureSet::SUPPORTED.iter() {

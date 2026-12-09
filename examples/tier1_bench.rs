@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 use zenanalyze::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 
 fn make_random(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
@@ -52,7 +52,7 @@ fn main() {
         println!("\n=== {} ===", label);
         let buf = make_random((w as usize) * (h as usize) * 3);
         let stride = (w as usize) * 3;
-        let mk = || PixelSlice::new(&buf, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+        let mk = || PixelView::new(&buf, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
 
         let iters = if w >= 4096 { 10 } else { 30 };
 

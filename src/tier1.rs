@@ -441,7 +441,7 @@ pub(crate) fn extract_tier1_into_dispatch<R: ChunkInput>(
     // the analyzer must use the right matrix for those bytes (BT.2020
     // for Rec.2020 sources, etc.) rather than the BT.601 sRGB
     // baseline. See `crate::luma::LumaWeights::for_primaries`.
-    let weights = crate::luma::LumaWeights::for_primaries(stream.primaries());
+    let weights = stream.luma_weights();
 
     let stripe_step = compute_stripe_step(w, h, pixel_budget);
     let row_bytes = w * 3;

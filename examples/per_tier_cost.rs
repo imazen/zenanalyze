@@ -8,7 +8,7 @@
 use zenanalyze::analyze_features;
 use zenanalyze::feature::{AnalysisFeature as AF, AnalysisQuery, FeatureSet};
 use zenbench::prelude::*;
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 
 fn img(n: usize, seed: u32) -> &'static [u8] {
     let mut s = seed;
@@ -39,7 +39,7 @@ fn main() {
             let buf = img(n, 0xC0FFEE ^ n as u32);
             let stride = (side * 3) as usize;
             let mk = move || {
-                PixelSlice::new(buf, side, side, stride, PixelDescriptor::RGB8_SRGB).unwrap()
+                PixelView::new(buf, side, side, stride, &zenpixels::formats::RGB8_SRGB).unwrap()
             };
 
             suite.compare(format!("per_tier_{sz}"), |g| {

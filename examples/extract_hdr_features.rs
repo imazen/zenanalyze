@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use zenanalyze::analyze_features;
 use zenanalyze::feature::{AnalysisFeature, AnalysisQuery, FeatureSet, FeatureValue};
-use zenpixels::{ColorPrimaries, PixelDescriptor, PixelSlice, TransferFunction};
+use zenpixels::{HlgMode, PixelFormat, PixelView, Primaries, Transfer};
 
 /// Parse the PNG `cICP` chunk → (primaries_code, transfer_code), if present.
 fn read_cicp(bytes: &[u8]) -> Option<(u8, u8)> {
@@ -42,17 +42,17 @@ fn read_cicp(bytes: &[u8]) -> Option<(u8, u8)> {
     None
 }
 
-fn map_primaries(code: u8) -> ColorPrimaries {
+fn map_primaries(code: u8) -> Primaries {
     match code {
-        9 => ColorPrimaries::Bt2020,
-        12 => ColorPrimaries::DisplayP3,
-        _ => ColorPrimaries::Bt709, // 1 (and fallback)
+        9 => Primaries::Bt2020,
+        12 => Primaries::DisplayP3,
+        _ => Primaries::Bt709, // 1 (and fallback)
     }
 }
-fn map_transfer(code: u8) -> TransferFunction {
+fn map_transfer(code: u8) -> Transfer {
     match code {
-        18 => TransferFunction::Hlg,
-        _ => TransferFunction::Pq, // 16 (and fallback — these are HDR renditions)
+        18 => Transfer::Hlg(HlgMode::Scene),
+        _ => Transfer::Pq, // 16 (and fallback — these are HDR renditions)
     }
 }
 
@@ -148,10 +148,12 @@ fn main() -> ExitCode {
         let (wd, ht) = (img.width(), img.height());
         let u16s = img.into_raw(); // native-endian u16, RGB
         let bytes: Vec<u8> = u16s.iter().flat_map(|&v| v.to_ne_bytes()).collect();
-        let desc = PixelDescriptor::RGB16
+        let desc = PixelFormat::RGB16_SRGB
             .with_transfer(map_transfer(tc))
-            .with_primaries(map_primaries(pc));
-        let slice = match PixelSlice::new(&bytes, wd, ht, (wd * 6) as usize, desc) {
+            .unwrap()
+            .with_primaries(map_primaries(pc))
+            .unwrap();
+        let slice = match PixelView::new(&bytes, wd, ht, (wd * 6) as usize, &desc) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("skip (slice {}): {e:?}", p.display());

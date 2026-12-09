@@ -260,9 +260,15 @@ macro_rules! features_table {
                 self,
                 requested: FeatureSet,
                 geometry: ImageGeometry,
-                source_descriptor: zenpixels::PixelDescriptor,
+                source_format: zenpixels::PixelFormat,
+                source_planar_layout: Option<zenpixels::PlanarLayout>,
             ) -> AnalysisResults {
-                let mut r = AnalysisResults::new(requested, geometry, source_descriptor);
+                let mut r = AnalysisResults::new(
+                    requested,
+                    geometry,
+                    source_format,
+                    source_planar_layout,
+                );
                 $(
                     $(#[$variant_attr])*
                     #[allow(deprecated)]
@@ -2249,7 +2255,8 @@ impl ImageGeometry {
 pub struct AnalysisResults {
     requested: FeatureSet,
     geometry: ImageGeometry,
-    source_descriptor: zenpixels::PixelDescriptor,
+    source_format: zenpixels::PixelFormat,
+    source_planar_layout: Option<zenpixels::PlanarLayout>,
     /// One entry per *populated* feature, sorted ascending by
     /// `AnalysisFeature::id`. Vec capacity is preallocated to
     /// `requested.len()` so the analyzer's `set` calls never realloc.
@@ -2265,12 +2272,14 @@ impl AnalysisResults {
     pub(crate) fn new(
         requested: FeatureSet,
         geometry: ImageGeometry,
-        source_descriptor: zenpixels::PixelDescriptor,
+        source_format: zenpixels::PixelFormat,
+        source_planar_layout: Option<zenpixels::PlanarLayout>,
     ) -> Self {
         Self {
             requested,
             geometry,
-            source_descriptor,
+            source_format,
+            source_planar_layout,
             values: Vec::with_capacity(requested.len() as usize),
         }
     }
@@ -2338,25 +2347,21 @@ impl AnalysisResults {
         self.geometry
     }
 
-    /// The source [`zenpixels::PixelDescriptor`] the analyzer ingested.
+    /// The source [`zenpixels::PixelFormat`] the analyzer ingested (or the
+    /// derived interleaved format for a planar input).
     ///
-    /// Codecs (zenavif / zenjxl / zenwebp / zenjpeg) read this to
-    /// drive bit-depth, primaries, transfer-function, color-model,
-    /// alpha-mode, and signal-range encode decisions — the analyzer
-    /// doesn't surface every descriptor field as a separate feature
-    /// because the descriptor is already a small `Copy` value with a
-    /// stable shape; callers can pull whatever they need with one
-    /// accessor instead of querying ten boolean features.
-    ///
-    /// For "is the image actually using the gamut?" / "does the bit
-    /// depth carry information?" decisions, pair this with the
-    /// `tier_depth` features ([`AnalysisFeature::EffectiveBitDepth`],
-    /// [`AnalysisFeature::HdrPresent`],
-    /// [`AnalysisFeature::WideGamutFraction`], …) which read the
-    /// pixel data, not just the metadata.
+    /// Codecs read this to drive bit-depth, primaries, transfer-function,
+    /// color-model, alpha-mode, and signal-range encode decisions.
     #[inline]
-    pub const fn source_descriptor(&self) -> zenpixels::PixelDescriptor {
-        self.source_descriptor
+    pub fn source_format(&self) -> &zenpixels::PixelFormat {
+        &self.source_format
+    }
+
+    /// The source [`zenpixels::PlanarLayout`] when the analyzer ingested a
+    /// [`zenpixels::PlanarView`], or `None` for packed interleaved inputs.
+    #[inline]
+    pub fn source_planar_layout(&self) -> Option<&zenpixels::PlanarLayout> {
+        self.source_planar_layout.as_ref()
     }
 
     /// Look up one feature's value. `None` if not requested, retired,
@@ -2449,7 +2454,8 @@ impl AnalysisResults {
         Ok(Self {
             requested,
             geometry: ImageGeometry::new(0, 0),
-            source_descriptor: zenpixels::PixelDescriptor::RGB8_SRGB,
+            source_format: zenpixels::PixelFormat::RGB8_SRGB,
+            source_planar_layout: None,
             values,
         })
     }
@@ -2702,7 +2708,8 @@ mod tests {
         let r = raw.into_results(
             requested,
             ImageGeometry::new(64, 64),
-            zenpixels::PixelDescriptor::RGB8_SRGB,
+            zenpixels::PixelFormat::RGB8_SRGB,
+            None,
         );
 
         assert_eq!(r.get_f32(AnalysisFeature::Variance), Some(12.5));
@@ -2759,7 +2766,8 @@ mod tests {
         let mut r = AnalysisResults::new(
             requested,
             ImageGeometry::new(1920, 1080),
-            zenpixels::PixelDescriptor::RGB8_SRGB,
+            zenpixels::PixelFormat::RGB8_SRGB,
+            None,
         );
         // Set values for everything in the requested set, deliberately
         // out of id-order to exercise the insertion-sort.
@@ -2806,7 +2814,8 @@ mod tests {
         let mut r = AnalysisResults::new(
             requested,
             ImageGeometry::new(64, 64),
-            zenpixels::PixelDescriptor::RGB8_SRGB,
+            zenpixels::PixelFormat::RGB8_SRGB,
+            None,
         );
         r.set(AnalysisFeature::Variance, 43.0_f32);
         r.set(AnalysisFeature::DistinctColorBins, 1234_u32);
@@ -2908,7 +2917,8 @@ mod tests {
         let mut r = AnalysisResults::new(
             FeatureSet::just(AnalysisFeature::Variance),
             ImageGeometry::new(64, 64),
-            zenpixels::PixelDescriptor::RGB8_SRGB,
+            zenpixels::PixelFormat::RGB8_SRGB,
+            None,
         );
         // EdgeDensity wasn't requested — debug_assert! must fire.
         r.set(AnalysisFeature::EdgeDensity, 0.0_f32);

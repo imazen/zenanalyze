@@ -172,12 +172,12 @@ pub(crate) fn chroma_subsample_dct_loss_rgb8(rgb: &[u8], w: usize, h: usize) -> 
         // from a genuinely computed zero-loss result).
         return f32::NAN;
     }
-    let slice = zenpixels::PixelSlice::new(
+    let slice = zenpixels::PixelView::new(
         rgb,
         w as u32,
         h as u32,
         w * 3,
-        zenpixels::PixelDescriptor::RGB8_SRGB,
+        &zenpixels::formats::RGB8_SRGB,
     )
     .unwrap();
     chroma_subsample_dct_loss_from_stream(&mut RowStream::new(slice).unwrap())

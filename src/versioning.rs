@@ -212,101 +212,452 @@ fn version_hash_for_name(name: &str) -> Option<u64> {
 /// errs toward distinguishing (e.g. unsignaled vs signaled-default diffuse-white
 /// hash apart even where the PQ anchor would coincide).
 #[must_use]
-pub fn descriptor_hash(slice: &zenpixels::PixelSlice<'_>) -> u64 {
-    let dw_nits = slice
-        .color_context()
-        .and_then(|c| c.diffuse_white)
-        .map(|d| d.nits());
-    descriptor_hash_of(&slice.descriptor(), dw_nits)
+pub fn descriptor_hash(view: &zenpixels::PixelView<'_>) -> u64 {
+    let dw_nits = view.format().color().diffuse_white().map(|d| d.nits());
+    descriptor_hash_of(view.format(), dw_nits)
 }
 
-// Serialized framing tags belong to this schema, not to enum memory layout.
-// Preserve zenpixels 0.2.16's original bytes (zenpixels-v0.2.16). The selected
-// 0.3.1 enums have the same named cases plus an uninhabited reserved variant.
-// An unsupported future case must fail rather than authorize incorrect reuse.
-const fn descriptor_transfer_tag(value: zenpixels::TransferFunction) -> u8 {
-    use zenpixels::TransferFunction as T;
+// Preserve zenpixels 0.2.16's original 11-byte FNV-1a serialization for every
+// historical {Linear, Srgb, Bt709, Pq, Hlg(Scene), Gamma22, Unknown} ×
+// {Bt709, Bt2020, DisplayP3, AdobeRgb, Unknown} × AlphaMode × SignalRange::Full
+// framing. Extended 0.6 framings use a distinct domain-separated FNV-1a digest
+// so no valid PixelFormat or PlanarView ever panics.
+const fn legacy_transfer_tag(value: zenpixels::Transfer) -> Option<u8> {
+    use zenpixels::{HlgMode, Transfer as T};
     match value {
-        T::Linear => 0,
-        T::Srgb => 1,
-        T::Bt709 => 2,
-        T::Pq => 3,
-        T::Hlg => 4,
-        T::Gamma22 => 5,
-        T::Unknown => 255,
-        _ => panic!("unsupported transfer function in descriptor reuse key"),
+        T::Linear => Some(0),
+        T::Srgb => Some(1),
+        T::Bt709 => Some(2),
+        T::Pq => Some(3),
+        T::Hlg(HlgMode::Scene) => Some(4),
+        T::Gamma22 => Some(5),
+        T::Unknown => Some(255),
+        _ => None,
     }
 }
 
-const fn descriptor_primaries_tag(value: zenpixels::ColorPrimaries) -> u8 {
-    use zenpixels::ColorPrimaries as P;
+const fn legacy_primaries_tag(value: zenpixels::Primaries) -> Option<u8> {
+    use zenpixels::Primaries as P;
     match value {
-        P::Bt709 => 1,
-        P::Bt2020 => 9,
-        P::DisplayP3 => 12,
-        P::AdobeRgb => 13,
-        P::Unknown => 255,
-        _ => panic!("unsupported primaries in descriptor reuse key"),
+        P::Bt709 => Some(1),
+        P::Bt2020 => Some(9),
+        P::DisplayP3 => Some(12),
+        P::AdobeRgb => Some(13),
+        P::Unknown => Some(255),
+        _ => None,
     }
 }
 
-const fn descriptor_alpha_tag(value: zenpixels::AlphaMode) -> u8 {
+const fn alpha_tag(value: zenpixels::AlphaMode) -> u8 {
     use zenpixels::AlphaMode as A;
     match value {
+        A::None => 0,
         A::Undefined => 1,
         A::Straight => 2,
         A::Premultiplied => 3,
         A::Opaque => 4,
-        _ => panic!("unsupported alpha mode in descriptor reuse key"),
+        _ => 254,
     }
 }
 
-/// The framing digest for an explicit descriptor + optional signaled diffuse-white
-/// (in nits) — the same hash [`descriptor_hash`] derives from a [`zenpixels::PixelSlice`],
-/// for callers that have the descriptor directly (e.g. the RGB8 fast path, which is
-/// `descriptor_hash_of(&PixelDescriptor::RGB8_SRGB, None)`).
+struct Fnv1a(u64);
+
+impl Fnv1a {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn write_u8(&mut self, b: u8) {
+        self.write(&[b]);
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write(&v.to_le_bytes());
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn hash_transfer(h: &mut Fnv1a, value: zenpixels::Transfer) {
+    use zenpixels::{HlgMode, Transfer as T};
+    match value {
+        T::Linear => h.write_u8(0),
+        T::Srgb => h.write_u8(1),
+        T::Bt709 => h.write_u8(2),
+        T::Pq => h.write_u8(3),
+        T::Hlg(HlgMode::Scene) => h.write_u8(4),
+        T::Gamma22 => h.write_u8(5),
+        T::Gamma28 => h.write_u8(6),
+        T::Bt601 => h.write_u8(7),
+        T::Smpte240M => h.write_u8(8),
+        T::Log100 => h.write_u8(9),
+        T::Log100Sqrt10 => h.write_u8(10),
+        T::Iec61966_2_4 => h.write_u8(11),
+        T::Bt1361 => h.write_u8(12),
+        T::Bt2020_10bit => h.write_u8(13),
+        T::Bt2020_12bit => h.write_u8(14),
+        T::AdobeRgb => h.write_u8(15),
+        T::DciCinema => h.write_u8(16),
+        T::Gamma(g) => {
+            h.write_u8(17);
+            h.write_u32(g.exponent().to_bits());
+        }
+        T::Hlg(HlgMode::Display(r)) => {
+            h.write_u8(18);
+            h.write_u32(r.peak().nits().to_bits());
+            h.write_u32(r.black_nits().to_bits());
+            h.write_u32(r.system_gamma().to_bits());
+        }
+        T::Unknown => h.write_u8(255),
+        other => {
+            h.write_u8(254);
+            let dbg = format!("{other:?}");
+            h.write_u32(dbg.len() as u32);
+            h.write(dbg.as_bytes());
+        }
+    }
+}
+
+fn hash_primaries(h: &mut Fnv1a, value: zenpixels::Primaries) {
+    use zenpixels::Primaries as P;
+    match value {
+        P::Bt709 => h.write_u8(1),
+        P::Bt470M => h.write_u8(4),
+        P::Bt470Bg => h.write_u8(5),
+        P::Bt601 => h.write_u8(6),
+        P::Smpte240M => h.write_u8(7),
+        P::GenericFilm => h.write_u8(8),
+        P::Bt2020 => h.write_u8(9),
+        P::Xyz => h.write_u8(10),
+        P::DciP3 => h.write_u8(11),
+        P::DisplayP3 => h.write_u8(12),
+        P::AdobeRgb => h.write_u8(13),
+        P::Ebu3213 => h.write_u8(22),
+        P::Unknown => h.write_u8(255),
+        other => {
+            h.write_u8(254);
+            let dbg = format!("{other:?}");
+            h.write_u32(dbg.len() as u32);
+            h.write(dbg.as_bytes());
+        }
+    }
+}
+
+fn hash_signal_range(h: &mut Fnv1a, range: zenpixels::SignalRange) {
+    match range {
+        zenpixels::SignalRange::Full => h.write_u8(0),
+        zenpixels::SignalRange::Narrow => h.write_u8(1),
+        _ => h.write_u8(254),
+    }
+}
+
+fn hash_color_space(h: &mut Fnv1a, color: &zenpixels::ColorSpace) {
+    use zenpixels::ColorSpace as C;
+    match color {
+        C::Rgb {
+            primaries,
+            transfer,
+            range,
+            alpha,
+            ..
+        } => {
+            h.write_u8(1);
+            hash_primaries(h, *primaries);
+            hash_transfer(h, *transfer);
+            hash_signal_range(h, *range);
+            h.write_u8(alpha_tag(*alpha));
+        }
+        C::RgbCustom {
+            primaries,
+            transfer,
+            range,
+            alpha,
+            ..
+        } => {
+            h.write_u8(2);
+            h.write(&primaries.to_cicp_extension_bytes());
+            hash_transfer(h, *transfer);
+            hash_signal_range(h, *range);
+            h.write_u8(alpha_tag(*alpha));
+        }
+        C::Gray {
+            transfer,
+            range,
+            alpha,
+            ..
+        } => {
+            h.write_u8(3);
+            hash_transfer(h, *transfer);
+            hash_signal_range(h, *range);
+            h.write_u8(alpha_tag(*alpha));
+        }
+        C::Xyz {
+            white_point, alpha, ..
+        } => {
+            h.write_u8(4);
+            let dbg = format!("{white_point:?}");
+            h.write_u32(dbg.len() as u32);
+            h.write(dbg.as_bytes());
+            h.write_u8(alpha_tag(*alpha));
+        }
+        C::Oklab { alpha, .. } => {
+            h.write_u8(5);
+            h.write_u8(alpha_tag(*alpha));
+        }
+        C::Perceptual { space, alpha, .. } => {
+            h.write_u8(6);
+            let dbg = format!("{space:?}");
+            h.write_u32(dbg.len() as u32);
+            h.write(dbg.as_bytes());
+            h.write_u8(alpha_tag(*alpha));
+        }
+        C::Cmyk {
+            inverted,
+            alpha,
+            icc,
+            ..
+        } => {
+            h.write_u8(7);
+            h.write_u8(u8::from(*inverted));
+            h.write_u8(alpha_tag(*alpha));
+            if let Some(bytes) = icc {
+                h.write_u8(1);
+                h.write_u64(fnv1a(bytes));
+                h.write_u32(bytes.len() as u32);
+            } else {
+                h.write_u8(0);
+            }
+        }
+        C::Icc {
+            profile,
+            color_channels,
+            alpha,
+            intent,
+            ..
+        } => {
+            h.write_u8(8);
+            h.write_u8(*color_channels);
+            h.write_u8(alpha_tag(*alpha));
+            let dbg = format!("{intent:?}");
+            h.write_u32(dbg.len() as u32);
+            h.write(dbg.as_bytes());
+            h.write_u64(fnv1a(profile));
+            h.write_u32(profile.len() as u32);
+        }
+        C::Untagged {
+            total_channels,
+            alpha,
+            ..
+        } => {
+            h.write_u8(9);
+            h.write_u8(*total_channels);
+            h.write_u8(alpha_tag(*alpha));
+        }
+        other => {
+            h.write_u8(254);
+            let dbg = format!("{other:?}");
+            h.write_u32(dbg.len() as u32);
+            h.write(dbg.as_bytes());
+        }
+    }
+}
+
+/// The framing digest for an explicit [`zenpixels::PixelFormat`] + optional
+/// signaled diffuse-white (in nits) — the same hash [`descriptor_hash`]
+/// derives from a [`zenpixels::PixelView`], for callers that have the format
+/// directly (e.g. the RGB8 fast path, which is
+/// `descriptor_hash_of(&PixelFormat::RGB8_SRGB, None)`).
+///
+/// Produces the exact historical 11-byte FNV-1a digest for every 0.2.16
+/// framing and a deterministic, collision-free, non-panicking digest for all
+/// extended `zenpixels 0.6` transfers, primaries, custom primaries, signal
+/// ranges, and color models.
 #[must_use]
-pub fn descriptor_hash_of(
-    descriptor: &zenpixels::PixelDescriptor,
-    diffuse_white_nits: Option<f32>,
-) -> u64 {
-    // Keep the historical serialization tags; enum representation is private.
-    // Alpha None uses 0, distinct from every named alpha tag (which start at 1).
-    // Unsignaled diffuse white retains the historical zero-bit encoding.
-    let dw = diffuse_white_nits
-        .map_or(0u64, |n| u64::from(n.to_bits()))
-        .to_le_bytes();
-    let bytes = [
-        descriptor_transfer_tag(descriptor.transfer),
-        descriptor_primaries_tag(descriptor.primaries),
-        descriptor.alpha.map_or(0u8, descriptor_alpha_tag),
-        dw[0],
-        dw[1],
-        dw[2],
-        dw[3],
-        dw[4],
-        dw[5],
-        dw[6],
-        dw[7],
-    ];
-    fnv1a(&bytes)
+pub fn descriptor_hash_of(format: &zenpixels::PixelFormat, diffuse_white_nits: Option<f32>) -> u64 {
+    let dw_nits = diffuse_white_nits.or_else(|| format.color().diffuse_white().map(|d| d.nits()));
+    match format.color() {
+        zenpixels::ColorSpace::Rgb {
+            primaries,
+            transfer,
+            range: zenpixels::SignalRange::Full,
+            alpha,
+            ..
+        } => {
+            if let (Some(t), Some(p)) = (
+                legacy_transfer_tag(*transfer),
+                legacy_primaries_tag(*primaries),
+            ) {
+                let dw = dw_nits
+                    .map_or(0u64, |n| u64::from(n.to_bits()))
+                    .to_le_bytes();
+                let bytes = [
+                    t,
+                    p,
+                    alpha_tag(*alpha),
+                    dw[0],
+                    dw[1],
+                    dw[2],
+                    dw[3],
+                    dw[4],
+                    dw[5],
+                    dw[6],
+                    dw[7],
+                ];
+                return fnv1a(&bytes);
+            }
+        }
+        zenpixels::ColorSpace::Gray {
+            transfer,
+            range: zenpixels::SignalRange::Full,
+            alpha,
+            ..
+        } => {
+            if let Some(t) = legacy_transfer_tag(*transfer) {
+                let dw = dw_nits
+                    .map_or(0u64, |n| u64::from(n.to_bits()))
+                    .to_le_bytes();
+                let bytes = [
+                    t,
+                    1u8, // Bt709 historical primaries tag for Gray
+                    alpha_tag(*alpha),
+                    dw[0],
+                    dw[1],
+                    dw[2],
+                    dw[3],
+                    dw[4],
+                    dw[5],
+                    dw[6],
+                    dw[7],
+                ];
+                return fnv1a(&bytes);
+            }
+        }
+        _ => {}
+    }
+
+    let mut h = Fnv1a::new();
+    h.write(b"zp06ext\0");
+    hash_color_space(&mut h, format.color());
+    match dw_nits {
+        None => h.write_u8(0),
+        Some(n) => {
+            h.write_u8(1);
+            h.write_u32(n.to_bits());
+        }
+    }
+    h.finish()
+}
+
+/// A stable, non-panicking framing digest for a [`zenpixels::PlanarView`].
+///
+/// Folds the planar color space, signal range, alpha mode, YCbCr matrix
+/// coefficients, chroma siting, per-plane roles & subsampling divisors, and
+/// any signaled diffuse-white anchor. Sample bit depth is omitted so 8-bit
+/// and 10-bit inputs sharing framing can share a reuse key where appropriate.
+#[must_use]
+pub fn planar_descriptor_hash(planar: &zenpixels::PlanarView<'_>) -> u64 {
+    let mut h = Fnv1a::new();
+    h.write(b"zp06pln\0");
+    if let Some(c) = planar.color() {
+        h.write_u8(1);
+        hash_color_space(&mut h, c);
+    } else {
+        h.write_u8(0);
+    }
+    match planar.effective_range() {
+        Some(r) => {
+            h.write_u8(1);
+            hash_signal_range(&mut h, r);
+        }
+        None => h.write_u8(0),
+    }
+    match planar.effective_alpha() {
+        Some(a) => {
+            h.write_u8(1);
+            h.write_u8(alpha_tag(a));
+        }
+        None => h.write_u8(0),
+    }
+    match planar.matrix_coefficients() {
+        Some(mc) => {
+            h.write_u8(1);
+            let dbg = format!("{mc:?}");
+            h.write_u32(dbg.len() as u32);
+            h.write(dbg.as_bytes());
+        }
+        None => h.write_u8(0),
+    }
+    let siting_dbg = format!("{:?}", planar.chroma_siting());
+    h.write_u32(siting_dbg.len() as u32);
+    h.write(siting_dbg.as_bytes());
+
+    let planes = planar.planes();
+    h.write_u32(planes.len() as u32);
+    for plane in planes {
+        let pf = plane.format();
+        let role_dbg = format!("{:?}", pf.role());
+        h.write_u32(role_dbg.len() as u32);
+        h.write(role_dbg.as_bytes());
+        let (hx, vy) = pf.subsampling_divisors();
+        h.write_u8(hx);
+        h.write_u8(vy);
+    }
+    match planar
+        .color()
+        .and_then(|c| c.diffuse_white())
+        .map(|d| d.nits())
+    {
+        None => h.write_u8(0),
+        Some(n) => {
+            h.write_u8(1);
+            h.write_u32(n.to_bits());
+        }
+    }
+    h.finish()
+}
+
+/// Framing digest for any [`zenpixels::ImageSignalView`], dispatching to
+/// [`descriptor_hash`] for packed views and [`planar_descriptor_hash`] for
+/// planar views.
+#[must_use]
+pub fn signal_descriptor_hash(signal: &zenpixels::ImageSignalView<'_>) -> u64 {
+    match signal {
+        zenpixels::ImageSignalView::Packed(v) => descriptor_hash(v),
+        zenpixels::ImageSignalView::Planar(p) => planar_descriptor_hash(p),
+    }
 }
 
 /// The framing digest of the **RGB8 sRGB fast path** —
-/// `descriptor_hash_of(&PixelDescriptor::RGB8_SRGB, None)`. This is the framing of
+/// `descriptor_hash_of(&PixelFormat::RGB8_SRGB, None)`. This is the framing of
 /// every [`crate::analyze_features_rgb8`] extraction (and the
 /// `extract_features_for_picker` example), so the in-workspace extractor can stamp
-/// provenance without naming a descriptor.
+/// provenance without naming a format.
 #[must_use]
 pub fn rgb8_srgb_descriptor_hash() -> u64 {
-    descriptor_hash_of(&zenpixels::PixelDescriptor::RGB8_SRGB, None)
+    descriptor_hash_of(&zenpixels::PixelFormat::RGB8_SRGB, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::feature::{AnalysisQuery, FeatureSet, FeatureValue};
-    use zenpixels::PixelDescriptor;
+    use zenpixels::{
+        AlphaMode, ColorSpace, DiffuseWhite, HlgMode, PixelFormat, PixelView, Primaries,
+        SampleLayout, SignalRange, Transfer,
+    };
 
     // ----------------------------------------------------------------------
     // The corpus — deterministic synthetic images exercising every feature.
@@ -318,7 +669,7 @@ mod tests {
         w: u32,
         h: u32,
         bytes: Vec<u8>,
-        descriptor: PixelDescriptor,
+        format: PixelFormat,
         rgb8_fast: bool,
         diffuse_white: Option<f32>,
     }
@@ -332,23 +683,16 @@ mod tests {
                 crate::analyze_features_rgb8(&self.bytes, self.w, self.h, &query)
             } else {
                 let stride = self.bytes.len() / self.h as usize;
-                let mut slice = zenpixels::PixelSlice::new(
-                    &self.bytes,
-                    self.w,
-                    self.h,
-                    stride,
-                    self.descriptor,
-                )
-                .expect("valid corpus slice");
-                if let Some(dw) = self.diffuse_white {
-                    use std::sync::Arc;
-                    use zenpixels::ColorContext;
-                    use zenpixels::hdr::DiffuseWhite;
-                    slice = slice.with_color_context(Arc::new(
-                        ColorContext::default().with_diffuse_white(DiffuseWhite::new(dw)),
-                    ));
-                }
-                crate::analyze_features(slice, &query).expect("corpus analysis")
+                let fmt = if let Some(dw) = self.diffuse_white {
+                    self.format
+                        .clone()
+                        .with_diffuse_white(DiffuseWhite::new_or_panic(dw))
+                } else {
+                    self.format.clone()
+                };
+                let view = PixelView::new(&self.bytes, self.w, self.h, stride, &fmt)
+                    .expect("valid corpus view");
+                crate::analyze_features(view, &query).expect("corpus analysis")
             };
             let mut out = Vec::new();
             for f in FeatureSet::SUPPORTED.iter() {
@@ -371,7 +715,7 @@ mod tests {
             w,
             h,
             bytes,
-            descriptor: PixelDescriptor::RGB8_SRGB,
+            format: PixelFormat::RGB8_SRGB,
             rgb8_fast: true,
             diffuse_white: None,
         }
@@ -388,7 +732,7 @@ mod tests {
             w,
             h,
             bytes,
-            descriptor: PixelDescriptor::RGBA8_SRGB,
+            format: PixelFormat::RGBA8_SRGB,
             rgb8_fast: false,
             diffuse_white: None,
         }
@@ -398,7 +742,6 @@ mod tests {
     /// nits, with the top quarter pushed into the HDR range by `peak_scale`.
     fn hdr_pq(w: u32, h: u32, diffuse_white: f32, peak_scale: f32) -> Case {
         use linear_srgb::default::{linear_to_pq, srgb_to_linear};
-        use zenpixels::TransferFunction;
         let mut u16s: Vec<u16> = Vec::with_capacity((w * h * 3) as usize);
         for y in 0..h {
             for x in 0..w {
@@ -416,7 +759,17 @@ mod tests {
             w,
             h,
             bytes,
-            descriptor: PixelDescriptor::RGB16.with_transfer(TransferFunction::Pq),
+            format: PixelFormat::new(
+                SampleLayout::RGB16,
+                ColorSpace::rgb(
+                    Primaries::Bt709,
+                    Transfer::Pq,
+                    SignalRange::Full,
+                    AlphaMode::None,
+                    None,
+                ),
+            )
+            .unwrap(),
             rgb8_fast: false,
             diffuse_white: Some(diffuse_white),
         }
@@ -427,7 +780,6 @@ mod tests {
     /// depth features take non-trivial values instead of the in-gamut constant.
     fn hdr_wide_gamut(w: u32, h: u32) -> Case {
         use linear_srgb::default::linear_to_pq;
-        use zenpixels::{ColorPrimaries, TransferFunction};
         let mut u16s: Vec<u16> = Vec::with_capacity((w * h * 3) as usize);
         for y in 0..h {
             for x in 0..w {
@@ -448,9 +800,7 @@ mod tests {
             w,
             h,
             bytes,
-            descriptor: PixelDescriptor::RGB16
-                .with_transfer(TransferFunction::Pq)
-                .with_primaries(ColorPrimaries::Bt2020),
+            format: PixelFormat::RGB16_BT2100_PQ,
             rgb8_fast: false,
             diffuse_white: Some(203.0),
         }
@@ -477,7 +827,7 @@ mod tests {
             w,
             h,
             bytes,
-            descriptor: PixelDescriptor::RGBF32_LINEAR,
+            format: PixelFormat::RGBF32_LINEAR,
             rgb8_fast: false,
             diffuse_white: None,
         }
@@ -489,8 +839,8 @@ mod tests {
     fn u16_rgb(
         w: u32,
         h: u32,
-        transfer: zenpixels::TransferFunction,
-        primaries: zenpixels::ColorPrimaries,
+        transfer: Transfer,
+        primaries: Primaries,
         diffuse_white: Option<f32>,
         f: impl Fn(u32, u32) -> [u16; 3],
     ) -> Case {
@@ -505,9 +855,17 @@ mod tests {
             w,
             h,
             bytes,
-            descriptor: PixelDescriptor::RGB16
-                .with_transfer(transfer)
-                .with_primaries(primaries),
+            format: PixelFormat::new(
+                SampleLayout::RGB16,
+                ColorSpace::rgb(
+                    primaries,
+                    transfer,
+                    SignalRange::Full,
+                    AlphaMode::None,
+                    None,
+                ),
+            )
+            .unwrap(),
             rgb8_fast: false,
             diffuse_white,
         }
@@ -526,8 +884,9 @@ mod tests {
             w,
             h,
             bytes,
-            descriptor: PixelDescriptor::RGBA8_SRGB
-                .with_alpha(Some(zenpixels::AlphaMode::Premultiplied)),
+            format: PixelFormat::RGBA8_SRGB
+                .with_alpha(AlphaMode::Premultiplied)
+                .unwrap(),
             rgb8_fast: false,
             diffuse_white: None,
         }
@@ -622,22 +981,15 @@ mod tests {
             hdr_linear_float(48, 48),             // RGBF32 super-white — wide_gamut_fraction/peak
             // --- descriptor path coverage: same logical content, framings the
             //     code branches on (so a per-path change is versioned). ---
+            u16_rgb(64, 48, Transfer::Srgb, Primaries::Bt709, None, |x, _| {
+                let v = (x * 65535 / 63) as u16;
+                [v, v / 2, 65535 - v]
+            }), // Native u16 SDR — versions the u8==u16==f32 consistency
             u16_rgb(
                 64,
                 48,
-                zenpixels::TransferFunction::Srgb,
-                zenpixels::ColorPrimaries::Bt709,
-                None,
-                |x, _| {
-                    let v = (x * 65535 / 63) as u16;
-                    [v, v / 2, 65535 - v]
-                },
-            ), // Native u16 SDR — versions the u8==u16==f32 consistency
-            u16_rgb(
-                64,
-                48,
-                zenpixels::TransferFunction::Pq,
-                zenpixels::ColorPrimaries::DisplayP3,
+                Transfer::Pq,
+                Primaries::DisplayP3,
                 Some(203.0),
                 |x, y| {
                     let lum = (3000 + x * 600) as u16;
@@ -651,8 +1003,8 @@ mod tests {
             u16_rgb(
                 64,
                 48,
-                zenpixels::TransferFunction::Hlg,
-                zenpixels::ColorPrimaries::Bt2020,
+                Transfer::Hlg(HlgMode::Scene),
+                Primaries::Bt2020,
                 Some(203.0),
                 |x, y| {
                     let v = ((x ^ y) * 700 % 60000) as u16;
@@ -1100,5 +1452,142 @@ mod tests {
         assert_eq!(caret_root("1.5.3"), "1"); // ≥1.0: minor is non-breaking
         assert_eq!(caret_root("2.0.0"), "2");
         assert_ne!(caret_root("0.2.0"), caret_root("2.0.0")); // not the bare digit
+    }
+
+    #[test]
+    fn extended_06_formats_never_panic_and_hash_distinctly() {
+        use std::collections::HashSet;
+        use zenpixels::{
+            CustomPrimaries, Gamma, HlgRendering, ImageSignalView, MatrixCoefficients, PlanarBuf,
+            PlaneBuf, PlaneFormat, PlaneRole, SampleType,
+        };
+
+        let transfers = [
+            Transfer::Linear,
+            Transfer::Srgb,
+            Transfer::Bt709,
+            Transfer::Gamma22,
+            Transfer::Gamma28,
+            Transfer::Bt601,
+            Transfer::Smpte240M,
+            Transfer::Log100,
+            Transfer::Log100Sqrt10,
+            Transfer::Iec61966_2_4,
+            Transfer::Bt1361,
+            Transfer::Bt2020_10bit,
+            Transfer::Bt2020_12bit,
+            Transfer::AdobeRgb,
+            Transfer::DciCinema,
+            Transfer::Gamma(Gamma::DCI_2_6),
+            Transfer::Pq,
+            Transfer::Hlg(HlgMode::Scene),
+            Transfer::Hlg(HlgMode::Display(HlgRendering::REFERENCE_1000_NIT)),
+            Transfer::Unknown,
+        ];
+        let mut seen = HashSet::new();
+        for tf in transfers {
+            let primaries = if matches!(tf, Transfer::Hlg(HlgMode::Display(_))) {
+                Primaries::Bt2020
+            } else {
+                Primaries::Bt709
+            };
+            let fmt = PixelFormat::new(
+                SampleLayout::RGB8,
+                ColorSpace::rgb(primaries, tf, SignalRange::Full, AlphaMode::None, None),
+            )
+            .unwrap();
+            let h = descriptor_hash_of(&fmt, None);
+            assert!(seen.insert(h), "collision on transfer {tf:?}");
+        }
+
+        let primaries_list = [
+            Primaries::Bt709,
+            Primaries::Bt470M,
+            Primaries::Bt470Bg,
+            Primaries::Bt601,
+            Primaries::Smpte240M,
+            Primaries::GenericFilm,
+            Primaries::Bt2020,
+            Primaries::Xyz,
+            Primaries::DciP3,
+            Primaries::DisplayP3,
+            Primaries::Ebu3213,
+            Primaries::AdobeRgb,
+            Primaries::Unknown,
+        ];
+        let mut seen_p = HashSet::new();
+        for pr in primaries_list {
+            let fmt = PixelFormat::new(
+                SampleLayout::RGB8,
+                ColorSpace::rgb(pr, Transfer::Srgb, SignalRange::Full, AlphaMode::None, None),
+            )
+            .unwrap();
+            let h = descriptor_hash_of(&fmt, None);
+            assert!(seen_p.insert(h), "collision on primaries {pr:?}");
+        }
+
+        // Narrow range differs from Full range
+        let full = PixelFormat::RGB8_SRGB;
+        let narrow = full.clone().with_range(SignalRange::Narrow).unwrap();
+        assert_ne!(
+            descriptor_hash_of(&full, None),
+            descriptor_hash_of(&narrow, None)
+        );
+
+        // Custom primaries differ from standard primaries and from each other
+        let aces0 = PixelFormat::new(
+            SampleLayout::RGBF32,
+            ColorSpace::rgb_custom(
+                CustomPrimaries::ACES_AP0,
+                Transfer::Linear,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ),
+        )
+        .unwrap();
+        let acescg = PixelFormat::new(
+            SampleLayout::RGBF32,
+            ColorSpace::rgb_custom(
+                CustomPrimaries::ACES_CG,
+                Transfer::Linear,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ),
+        )
+        .unwrap();
+        assert_ne!(
+            descriptor_hash_of(&aces0, None),
+            descriptor_hash_of(&acescg, None)
+        );
+        assert_ne!(
+            descriptor_hash_of(&aces0, None),
+            descriptor_hash_of(&PixelFormat::RGBF32_LINEAR, None)
+        );
+
+        // Planar & ImageSignalView hashing
+        let y = PlaneBuf::new(8, 8, PlaneFormat::new(PlaneRole::Y, SampleType::U8)).unwrap();
+        let cb = PlaneBuf::new(
+            4,
+            4,
+            PlaneFormat::new(PlaneRole::Cb, SampleType::U8).with_subsampling_420(),
+        )
+        .unwrap();
+        let cr = PlaneBuf::new(
+            4,
+            4,
+            PlaneFormat::new(PlaneRole::Cr, SampleType::U8).with_subsampling_420(),
+        )
+        .unwrap();
+        let p = PlanarBuf::new(8, 8, vec![y, cb, cr])
+            .unwrap()
+            .with_color(ColorSpace::SRGB)
+            .with_matrix_coefficients(MatrixCoefficients::BT709)
+            .with_range_override(SignalRange::Narrow);
+        let pv = p.as_view();
+        let ph = planar_descriptor_hash(&pv);
+        assert_eq!(ph, signal_descriptor_hash(&ImageSignalView::Planar(pv)));
+        assert_ne!(ph, rgb8_srgb_descriptor_hash());
     }
 }

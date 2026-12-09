@@ -24,7 +24,7 @@ use std::hint::black_box;
 use std::time::Instant;
 use zenanalyze::analyze_features;
 use zenanalyze::feature::{AnalysisQuery, FeatureSet};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelView;
 
 /// Deterministic pseudo-random RGB8 of `side × side`.
 fn make_image(side: u32) -> Vec<u8> {
@@ -44,17 +44,18 @@ fn time_pass(side: u32, iters: usize, q: &AnalysisQuery) -> f64 {
     let stride = (side * 3) as usize;
     // Warmup (page-in, branch-predictor, code cache).
     for _ in 0..3 {
-        let slice = PixelSlice::new(&buf, side, side, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+        let slice =
+            PixelView::new(&buf, side, side, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
         let _ = black_box(analyze_features(black_box(slice), q));
     }
     let t = Instant::now();
     for _ in 0..iters {
-        let slice = PixelSlice::new(
+        let slice = PixelView::new(
             black_box(&buf),
             side,
             side,
             stride,
-            PixelDescriptor::RGB8_SRGB,
+            &zenpixels::formats::RGB8_SRGB,
         )
         .unwrap();
         let _ = black_box(analyze_features(black_box(slice), black_box(q)));
@@ -79,8 +80,14 @@ fn main() {
             .and_then(|a| a.parse().ok())
             .unwrap_or(3);
         for _ in 0..iters {
-            let slice =
-                PixelSlice::new(black_box(&buf), w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+            let slice = PixelView::new(
+                black_box(&buf),
+                w,
+                h,
+                stride,
+                &zenpixels::formats::RGB8_SRGB,
+            )
+            .unwrap();
             let _ = black_box(analyze_features(black_box(slice), black_box(&q)));
         }
         eprintln!(

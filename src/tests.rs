@@ -69,7 +69,7 @@ impl AnalyzerConfig {
 
 /// Equivalent of the legacy `analyze(slice)` — every feature, default
 /// budgets. Used by tests that want field-style access.
-pub(crate) fn analyze(slice: PixelSlice<'_>) -> Result<TestOutput, String> {
+pub(crate) fn analyze(slice: PixelView<'_>) -> Result<TestOutput, String> {
     let (raw, geom) = crate::analyze_full_raw_for_test(slice, false).map_err(|e| e.to_string())?;
     Ok(TestOutput::from_raw_geom(raw, geom))
 }
@@ -79,7 +79,7 @@ pub(crate) fn analyze(slice: PixelSlice<'_>) -> Result<TestOutput, String> {
 /// default (the only knob the legacy `AnalyzerConfig` exposed via
 /// its `default()` / `full()` constructors).
 pub(crate) fn analyze_with(
-    slice: PixelSlice<'_>,
+    slice: PixelView<'_>,
     config: &AnalyzerConfig,
 ) -> Result<TestOutput, String> {
     let (raw, geom) =
@@ -90,7 +90,7 @@ pub(crate) fn analyze_with(
 /// Equivalent of the legacy `analyze_rgb8(rgb, w, h)`.
 pub(crate) fn analyze_rgb8(rgb: &[u8], w: u32, h: u32) -> TestOutput {
     let stride = (w as usize) * 3;
-    let slice = PixelSlice::new(rgb, w, h, stride, PixelDescriptor::RGB8_SRGB)
+    let slice = PixelView::new(rgb, w, h, stride, &zenpixels::formats::RGB8_SRGB)
         .expect("RGB8 PixelSlice from packed buffer");
     analyze(slice).expect("analyze never fails on RGB8")
 }
@@ -98,7 +98,7 @@ pub(crate) fn analyze_rgb8(rgb: &[u8], w: u32, h: u32) -> TestOutput {
 /// Equivalent of the legacy `analyze_rgb8_with(rgb, w, h, config)`.
 pub(crate) fn analyze_rgb8_with(rgb: &[u8], w: u32, h: u32, config: &AnalyzerConfig) -> TestOutput {
     let stride = (w as usize) * 3;
-    let slice = PixelSlice::new(rgb, w, h, stride, PixelDescriptor::RGB8_SRGB)
+    let slice = PixelView::new(rgb, w, h, stride, &zenpixels::formats::RGB8_SRGB)
         .expect("RGB8 PixelSlice from packed buffer");
     analyze_with(slice, config).expect("analyze never fails on RGB8")
 }
@@ -225,10 +225,10 @@ fn analyze_with_default_matches_legacy_analyze() {
     let h = 256;
     let rgb = synth_rgb(w, h, 12345);
     let stride = (w as usize) * 3;
-    let slice = PixelSlice::new(&rgb, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+    let slice = PixelView::new(&rgb, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
     let legacy = analyze(slice).unwrap();
 
-    let slice2 = PixelSlice::new(&rgb, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+    let slice2 = PixelView::new(&rgb, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
     let with_default = analyze_with(slice2, &AnalyzerConfig::default()).unwrap();
 
     // Every numeric field that contributes to oracle decisions must match exactly.
@@ -267,10 +267,10 @@ fn analyze_with_full_budget_changes_results_on_large_image() {
     let rgb = synth_rgb(w, h, 7);
     let stride = (w as usize) * 3;
 
-    let s1 = PixelSlice::new(&rgb, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s1 = PixelView::new(&rgb, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
     let default = analyze_with(s1, &AnalyzerConfig::default()).unwrap();
 
-    let s2 = PixelSlice::new(&rgb, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s2 = PixelView::new(&rgb, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
     let full = analyze_with(s2, &AnalyzerConfig::full()).unwrap();
 
     let differs = default.variance != full.variance
@@ -337,7 +337,7 @@ fn fill_solid_f32(w: u32, h: u32, channels: usize, value: f32) -> Vec<u8> {
 #[test]
 fn pixel_coverage_rgb8_srgb() {
     let buf = fill_solid_rgb8(32, 32, [128, 64, 200]);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let out = analyze(s).expect("RGB8_SRGB analyze");
     assert_eq!(out.width, 32);
     assert_eq!(out.height, 32);
@@ -347,7 +347,7 @@ fn pixel_coverage_rgb8_srgb() {
 fn pixel_coverage_rgba8_srgb() {
     // zenwebp / zenpng / zenjpeg: 8-bit RGBA input.
     let buf = fill_solid_rgba8(32, 32, [128, 64, 200, 255]);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 4, PixelDescriptor::RGBA8_SRGB).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 4, &zenpixels::formats::RGBA8_SRGB).unwrap();
     let out = analyze(s).expect("RGBA8_SRGB analyze");
     assert_eq!(out.width, 32);
     assert_eq!(out.height, 32);
@@ -357,7 +357,7 @@ fn pixel_coverage_rgba8_srgb() {
 fn pixel_coverage_bgra8_srgb() {
     // imageflow / win32 / browser canvas: BGRA byte order.
     let buf = fill_solid_rgba8(32, 32, [200, 64, 128, 255]);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 4, PixelDescriptor::BGRA8_SRGB).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 4, &zenpixels::formats::BGRA8_SRGB).unwrap();
     let out = analyze(s).expect("BGRA8_SRGB analyze");
     assert_eq!(out.width, 32);
     assert_eq!(out.height, 32);
@@ -367,7 +367,7 @@ fn pixel_coverage_bgra8_srgb() {
 fn pixel_coverage_rgb16_srgb() {
     // zenpng / zenavif / zenjpeg: 16-bit RGB input.
     let buf = fill_solid_u16(32, 32, 3, 32_000);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 6, PixelDescriptor::RGB16_SRGB).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 6, &zenpixels::formats::RGB16_SRGB).unwrap();
     let out = analyze(s).expect("RGB16_SRGB analyze");
     assert_eq!(out.width, 32);
     assert_eq!(out.height, 32);
@@ -376,7 +376,7 @@ fn pixel_coverage_rgb16_srgb() {
 #[test]
 fn pixel_coverage_rgba16_srgb() {
     let buf = fill_solid_u16(32, 32, 4, 32_000);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 8, PixelDescriptor::RGBA16_SRGB).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 8, &zenpixels::formats::RGBA16_SRGB).unwrap();
     let out = analyze(s).expect("RGBA16_SRGB analyze");
     assert_eq!(out.width, 32);
     assert_eq!(out.height, 32);
@@ -388,7 +388,7 @@ fn pixel_coverage_rgbf32_linear() {
     // post-convert sRGB display bytes as the feature surface — the trees
     // don't see linear values.
     let buf = fill_solid_f32(32, 32, 3, 0.5);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 12, PixelDescriptor::RGBF32_LINEAR).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 12, &zenpixels::formats::RGBF32_LINEAR).unwrap();
     let out = analyze(s).expect("RGBF32_LINEAR analyze");
     assert_eq!(out.width, 32);
     assert_eq!(out.height, 32);
@@ -397,7 +397,7 @@ fn pixel_coverage_rgbf32_linear() {
 #[test]
 fn pixel_coverage_rgbaf32_linear() {
     let buf = fill_solid_f32(32, 32, 4, 0.5);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 16, PixelDescriptor::RGBAF32_LINEAR).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 16, &zenpixels::formats::RGBAF32_LINEAR).unwrap();
     let out = analyze(s).expect("RGBAF32_LINEAR analyze");
     assert_eq!(out.width, 32);
     assert_eq!(out.height, 32);
@@ -406,7 +406,7 @@ fn pixel_coverage_rgbaf32_linear() {
 #[test]
 fn pixel_coverage_gray8_srgb() {
     let buf = vec![128u8; 32 * 32];
-    let s = PixelSlice::new(&buf, 32, 32, 32, PixelDescriptor::GRAY8_SRGB).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32, &zenpixels::formats::GRAY8_SRGB).unwrap();
     let out = analyze(s).expect("GRAY8_SRGB analyze");
     assert_eq!(out.width, 32);
     assert_eq!(out.height, 32);
@@ -415,7 +415,7 @@ fn pixel_coverage_gray8_srgb() {
 #[test]
 fn pixel_coverage_gray16_srgb() {
     let buf = fill_solid_u16(32, 32, 1, 32_000);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 2, PixelDescriptor::GRAY16_SRGB).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 2, &zenpixels::formats::GRAY16_SRGB).unwrap();
     let out = analyze(s).expect("GRAY16_SRGB analyze");
     assert_eq!(out.width, 32);
     assert_eq!(out.height, 32);
@@ -424,7 +424,7 @@ fn pixel_coverage_gray16_srgb() {
 #[test]
 fn pixel_coverage_grayf32_linear() {
     let buf = fill_solid_f32(32, 32, 1, 0.5);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 4, PixelDescriptor::GRAYF32_LINEAR).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 4, &zenpixels::formats::GRAYF32_LINEAR).unwrap();
     let out = analyze(s).expect("GRAYF32_LINEAR analyze");
     assert_eq!(out.width, 32);
     assert_eq!(out.height, 32);
@@ -632,8 +632,8 @@ fn large_image_default_budget_differs_from_full_budget() {
     let h = 2048;
     let rgb = synth_rgb(w, h, 23);
     let stride = (w as usize) * 3;
-    let s_def = PixelSlice::new(&rgb, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
-    let s_full = PixelSlice::new(&rgb, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s_def = PixelView::new(&rgb, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
+    let s_full = PixelView::new(&rgb, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
     let def = analyze_with(s_def, &AnalyzerConfig::default()).unwrap();
     let full = analyze_with(s_full, &AnalyzerConfig::full()).unwrap();
 
@@ -856,7 +856,7 @@ fn tier2_bottom_edge_partial_fragment_is_counted() {
 #[test]
 fn alpha_absent_for_rgb8_input() {
     let rgb = synth_rgb(64, 64, 1);
-    let s = PixelSlice::new(&rgb, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&rgb, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let out = analyze(s).unwrap();
     assert!(!out.alpha_present);
     assert_eq!(out.alpha_used_fraction, 0.0);
@@ -872,7 +872,7 @@ fn alpha_present_but_fully_opaque_for_rgba_all_255() {
         chunk[2] = 50;
         chunk[3] = 255; // fully opaque
     }
-    let s = PixelSlice::new(&rgba, 64, 64, 64 * 4, PixelDescriptor::RGBA8_SRGB).unwrap();
+    let s = PixelView::new(&rgba, 64, 64, 64 * 4, &zenpixels::formats::RGBA8_SRGB).unwrap();
     let out = analyze(s).unwrap();
     assert!(out.alpha_present);
     assert_eq!(
@@ -894,7 +894,7 @@ fn alpha_bimodal_score_high_for_text_on_transparent() {
         chunk[2] = 0;
         chunk[3] = if i % 2 == 0 { 0 } else { 255 };
     }
-    let s = PixelSlice::new(&rgba, 64, 64, 64 * 4, PixelDescriptor::RGBA8_SRGB).unwrap();
+    let s = PixelView::new(&rgba, 64, 64, 64 * 4, &zenpixels::formats::RGBA8_SRGB).unwrap();
     let out = analyze(s).unwrap();
     assert!(out.alpha_present);
     assert!(
@@ -923,7 +923,7 @@ fn alpha_unimodal_low_score_for_smooth_gradient() {
             rgba[i + 3] = x as u8; // 0..255 across width
         }
     }
-    let s = PixelSlice::new(&rgba, 256, 64, 256 * 4, PixelDescriptor::RGBA8_SRGB).unwrap();
+    let s = PixelView::new(&rgba, 256, 64, 256 * 4, &zenpixels::formats::RGBA8_SRGB).unwrap();
     let out = analyze(s).unwrap();
     assert!(out.alpha_present);
     // Both quarters get ~25% each (alpha 0..63 and 192..255), middle gets ~50%.
@@ -941,7 +941,7 @@ fn alpha_works_on_bgra() {
     for chunk in bgra.chunks_exact_mut(4) {
         chunk[3] = 255;
     }
-    let s = PixelSlice::new(&bgra, 64, 64, 64 * 4, PixelDescriptor::BGRA8_SRGB).unwrap();
+    let s = PixelView::new(&bgra, 64, 64, 64 * 4, &zenpixels::formats::BGRA8_SRGB).unwrap();
     let out = analyze(s).unwrap();
     assert!(out.alpha_present);
     assert_eq!(out.alpha_used_fraction, 0.0);
@@ -956,7 +956,7 @@ fn alpha_works_on_rgba16() {
         chunk[6] = 0xFF;
         chunk[7] = 0xFF;
     }
-    let s = PixelSlice::new(&rgba16, 64, 64, 64 * 8, PixelDescriptor::RGBA16_SRGB).unwrap();
+    let s = PixelView::new(&rgba16, 64, 64, 64 * 8, &zenpixels::formats::RGBA16_SRGB).unwrap();
     let out = analyze(s).unwrap();
     assert!(out.alpha_present);
     assert_eq!(out.alpha_used_fraction, 0.0);
@@ -972,7 +972,7 @@ fn colourfulness_zero_for_grayscale() {
     // All-gray RGB: rg = R-G = 0, yb = 0.5(R+G)-B = 0. Both means
     // and variances zero ⇒ M3 = 0.
     let rgb = vec![128u8; 64 * 64 * 3];
-    let s = PixelSlice::new(&rgb, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&rgb, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let out = analyze(s).unwrap();
     assert!(
         out.colourfulness.abs() < 0.5,
@@ -988,7 +988,7 @@ fn colourfulness_high_for_saturated_colour() {
     for i in (0..rgb.len()).step_by(3) {
         rgb[i] = 255; // R only
     }
-    let s = PixelSlice::new(&rgb, 256, 64, 256 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&rgb, 256, 64, 256 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let out = analyze(s).unwrap();
     assert!(
         out.colourfulness > 50.0,
@@ -1000,7 +1000,7 @@ fn colourfulness_high_for_saturated_colour() {
 #[test]
 fn laplacian_variance_zero_for_flat_image() {
     let rgb = vec![80u8; 64 * 64 * 3];
-    let s = PixelSlice::new(&rgb, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&rgb, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let out = analyze(s).unwrap();
     assert!(
         out.laplacian_variance < 0.001,
@@ -1073,7 +1073,7 @@ fn variance_spread_nonzero_for_heterogeneous_content() {
 #[test]
 fn dct_compressibility_low_for_flat_image() {
     let rgb = vec![100u8; 64 * 64 * 3];
-    let s = PixelSlice::new(&rgb, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&rgb, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let out = analyze(s).unwrap();
     assert!(
         out.dct_compressibility_y < 1.0,
@@ -1227,7 +1227,7 @@ fn alpha_works_on_rgbaf32() {
         let bytes = 1.0f32.to_le_bytes();
         chunk[12..16].copy_from_slice(&bytes);
     }
-    let s = PixelSlice::new(&buf, 64, 64, 64 * 16, PixelDescriptor::RGBAF32_LINEAR).unwrap();
+    let s = PixelView::new(&buf, 64, 64, 64 * 16, &zenpixels::formats::RGBAF32_LINEAR).unwrap();
     let out = analyze(s).unwrap();
     assert!(out.alpha_present);
     assert_eq!(out.alpha_used_fraction, 0.0);
@@ -1327,7 +1327,7 @@ fn analyze_features_accepts_rgba8_without_opt_in() {
     use crate::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
 
     let buf = fill_solid_rgba8(32, 32, [128, 64, 200, 255]);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 4, PixelDescriptor::RGBA8_SRGB).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 4, &zenpixels::formats::RGBA8_SRGB).unwrap();
     let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::Variance));
     let r = crate::analyze_features(s, &q).expect("RGBA8 must be accepted");
     assert!(r.get(AnalysisFeature::Variance).is_some());
@@ -1341,7 +1341,7 @@ fn analyze_features_accepts_native_rgb8_without_opt_in() {
     use crate::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
 
     let buf = fill_solid_rgb8(32, 32, [128, 64, 200]);
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::Variance));
     let r = crate::analyze_features(s, &q).expect("RGB8_SRGB must pass without opt-in");
     assert!(r.get(AnalysisFeature::Variance).is_some());
@@ -1662,7 +1662,7 @@ fn math_lock_alpha_present_distinguishes_rgb_vs_rgba() {
 
     // RGB8: alpha_present must be false (no alpha channel).
     let rgb = fill_solid_rgb8(16, 16, [128, 64, 200]);
-    let s = PixelSlice::new(&rgb, 16, 16, 16 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&rgb, 16, 16, 16 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::AlphaPresent));
     let r = crate::analyze_features(s, &q).unwrap();
     assert_eq!(
@@ -1674,7 +1674,7 @@ fn math_lock_alpha_present_distinguishes_rgb_vs_rgba() {
     // RGBA8 with all-opaque alpha: alpha_present is still TRUE
     // (channel exists, even if every value is 255).
     let rgba = fill_solid_rgba8(16, 16, [128, 64, 200, 255]);
-    let s = PixelSlice::new(&rgba, 16, 16, 16 * 4, PixelDescriptor::RGBA8_SRGB).unwrap();
+    let s = PixelView::new(&rgba, 16, 16, 16 * 4, &zenpixels::formats::RGBA8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     assert_eq!(
         r.get(AnalysisFeature::AlphaPresent)
@@ -1720,7 +1720,7 @@ fn internal_query_with_overrides_runs_full_analyzer() {
     use crate::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
 
     let rgb = synth_rgb(64, 64, 99);
-    let slice = PixelSlice::new(&rgb, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let slice = PixelView::new(&rgb, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
 
     let iq = AnalysisQuery::__internal_with_overrides(
         FeatureSet::SUPPORTED,
@@ -1779,7 +1779,7 @@ fn dispatch_axes_alpha_only_runs_alpha_pass() {
     use crate::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
 
     let rgba = fill_solid_rgba8(32, 32, [10, 20, 30, 200]);
-    let s = PixelSlice::new(&rgba, 32, 32, 32 * 4, PixelDescriptor::RGBA8_SRGB).unwrap();
+    let s = PixelView::new(&rgba, 32, 32, 32 * 4, &zenpixels::formats::RGBA8_SRGB).unwrap();
     let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::AlphaUsedFraction));
     let r = crate::analyze_features(s, &q).unwrap();
     let frac = r
@@ -1857,7 +1857,7 @@ fn run_dispatch(want_pal: bool, want_t2: bool, want_t3: bool, want_alpha: bool) 
 
     // Use RGBA8 as the source so alpha exists when requested.
     let rgba = fill_solid_rgba8(64, 64, [10, 20, 30, 200]);
-    let s = PixelSlice::new(&rgba, 64, 64, 64 * 4, PixelDescriptor::RGBA8_SRGB).unwrap();
+    let s = PixelView::new(&rgba, 64, 64, 64 * 4, &zenpixels::formats::RGBA8_SRGB).unwrap();
     let r = crate::analyze_features(s, &AnalysisQuery::new(fs)).expect("dispatch arm runs");
 
     assert!(r.get(AnalysisFeature::Variance).is_some());
@@ -1907,7 +1907,14 @@ fn alpha_works_on_graya8() {
         px[0] = 128;
         px[1] = 100; // partial alpha
     }
-    let s = PixelSlice::new(&buf, w, h, (w * 2) as usize, PixelDescriptor::GRAYA8_SRGB).unwrap();
+    let s = PixelView::new(
+        &buf,
+        w,
+        h,
+        (w * 2) as usize,
+        &zenpixels::formats::GRAYA8_SRGB,
+    )
+    .unwrap();
     let q = AnalysisQuery::new(
         FeatureSet::just(AnalysisFeature::AlphaPresent).with(AnalysisFeature::AlphaUsedFraction),
     );
@@ -1939,7 +1946,17 @@ fn alpha_works_on_graya16() {
         px[2] = 0xFF;
         px[3] = 0xFF;
     }
-    let s = PixelSlice::new(&buf, w, h, (w * 4) as usize, PixelDescriptor::GRAYA16_SRGB).unwrap();
+    let fmt = PixelFormat::new(
+        zenpixels::SampleLayout::GRAYA16,
+        zenpixels::ColorSpace::gray(
+            zenpixels::Transfer::Srgb,
+            zenpixels::SignalRange::Full,
+            zenpixels::AlphaMode::Straight,
+            None,
+        ),
+    )
+    .unwrap();
+    let s = PixelView::new(&buf, w, h, (w * 4) as usize, &fmt).unwrap();
     let q = AnalysisQuery::new(
         FeatureSet::just(AnalysisFeature::AlphaPresent).with(AnalysisFeature::AlphaUsedFraction),
     );
@@ -1971,14 +1988,17 @@ fn alpha_works_on_grayaf32() {
         px[0..4].copy_from_slice(&l);
         px[4..8].copy_from_slice(&a);
     }
-    let s = PixelSlice::new(
-        &buf,
-        w,
-        h,
-        (w * 8) as usize,
-        PixelDescriptor::GRAYAF32_LINEAR,
+    let fmt = PixelFormat::new(
+        zenpixels::SampleLayout::GRAYAF32,
+        zenpixels::ColorSpace::gray(
+            zenpixels::Transfer::Linear,
+            zenpixels::SignalRange::Full,
+            zenpixels::AlphaMode::Straight,
+            None,
+        ),
     )
     .unwrap();
+    let s = PixelView::new(&buf, w, h, (w * 8) as usize, &fmt).unwrap();
     let q = AnalysisQuery::new(
         FeatureSet::just(AnalysisFeature::AlphaPresent).with(AnalysisFeature::AlphaUsedFraction),
     );
@@ -2012,7 +2032,8 @@ fn row_stream_fetch_range_native_zero_copy_path() {
     for (yi, row) in rgb.chunks_exact_mut((w * 3) as usize).enumerate() {
         row.fill(yi as u8 + 1);
     }
-    let slice = PixelSlice::new(&rgb, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+    let slice =
+        PixelView::new(&rgb, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap();
     let mut stream = crate::row_stream::RowStream::new(slice).unwrap();
     let mut dst = vec![0u8; (w * 3 * 3) as usize];
     stream.fetch_range(1..4, &mut dst);
@@ -2034,7 +2055,8 @@ fn row_stream_fetch_into_panics_on_oob_row() {
     let w: u32 = 4;
     let h: u32 = 2;
     let rgb = vec![0u8; (w * h * 3) as usize];
-    let slice = PixelSlice::new(&rgb, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+    let slice =
+        PixelView::new(&rgb, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap();
     let mut stream = crate::row_stream::RowStream::new(slice).unwrap();
     let mut dst = vec![0u8; (w * 3) as usize];
     stream.fetch_into(2, &mut dst); // y == height ⇒ panic
@@ -2046,7 +2068,8 @@ fn row_stream_borrow_row_panics_on_oob_row() {
     let w: u32 = 4;
     let h: u32 = 2;
     let rgb = vec![0u8; (w * h * 3) as usize];
-    let slice = PixelSlice::new(&rgb, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+    let slice =
+        PixelView::new(&rgb, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap();
     let mut stream = crate::row_stream::RowStream::new(slice).unwrap();
     let _ = stream.borrow_row(99);
 }
@@ -2059,8 +2082,14 @@ fn row_stream_convert_path_produces_rgb8_for_rgba8_input() {
     let w: u32 = 4;
     let h: u32 = 4;
     let rgba = fill_solid_rgba8(w, h, [10, 20, 30, 255]);
-    let slice =
-        PixelSlice::new(&rgba, w, h, (w * 4) as usize, PixelDescriptor::RGBA8_SRGB).unwrap();
+    let slice = PixelView::new(
+        &rgba,
+        w,
+        h,
+        (w * 4) as usize,
+        &zenpixels::formats::RGBA8_SRGB,
+    )
+    .unwrap();
     let mut stream = crate::row_stream::RowStream::new(slice).unwrap();
     let row = stream.borrow_row(0);
     assert_eq!(row.len(), (w * 3) as usize);
@@ -2083,9 +2112,9 @@ fn zero_height_image_returns_no_signals() {
     let w: u32 = 16;
     let h: u32 = 0;
     let buf = Vec::<u8>::new();
-    let s = PixelSlice::new(&buf, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+    assert!(PixelView::new(&buf, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).is_err());
     let q = AnalysisQuery::new(FeatureSet::SUPPORTED);
-    let r = crate::analyze_features(s, &q).unwrap();
+    let r = crate::analyze_features_rgb8(&buf, w, h, &q);
     // Geometry round-trips; features default to None / 0 since the
     // analyzer's per-tier guards bail on zero-size.
     assert_eq!(r.geometry().width(), 16);
@@ -2191,12 +2220,26 @@ fn wide_gamut_u8_to_u16_promotion_is_bit_identical() {
     );
 
     // Source #1: native RGB8.
-    let s8 = PixelSlice::new(&rgb8, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s8 = PixelView::new(
+        &rgb8,
+        w,
+        h,
+        (w * 3) as usize,
+        &zenpixels::formats::RGB8_SRGB,
+    )
+    .unwrap();
     let r8 = crate::analyze_features(s8, &query).unwrap();
 
     // Source #2: u8-promoted RGB16, read by the analyzer through
     // RowConverter — should narrow back to identical RGB8 bytes.
-    let s16 = PixelSlice::new(&rgb16, w, h, (w * 6) as usize, PixelDescriptor::RGB16_SRGB).unwrap();
+    let s16 = PixelView::new(
+        &rgb16,
+        w,
+        h,
+        (w * 6) as usize,
+        &zenpixels::formats::RGB16_SRGB,
+    )
+    .unwrap();
     let r16 = crate::analyze_features(s16, &query).unwrap();
 
     // Bit-equality on every f32 / u32 feature.
@@ -2263,13 +2306,20 @@ fn wide_gamut_rgba16_promoted_from_rgba8_is_bit_identical() {
             .with(AnalysisFeature::AlphaBimodalScore),
     );
 
-    let s8 = PixelSlice::new(&rgba8, w, h, (w * 4) as usize, PixelDescriptor::RGBA8_SRGB).unwrap();
-    let s16 = PixelSlice::new(
+    let s8 = PixelView::new(
+        &rgba8,
+        w,
+        h,
+        (w * 4) as usize,
+        &zenpixels::formats::RGBA8_SRGB,
+    )
+    .unwrap();
+    let s16 = PixelView::new(
         &rgba16,
         w,
         h,
         (w * 8) as usize,
-        PixelDescriptor::RGBA16_SRGB,
+        &zenpixels::formats::RGBA16_SRGB,
     )
     .unwrap();
 
@@ -2307,8 +2357,8 @@ fn wide_gamut_displayp3_8bit_runs_without_error() {
     let w: u32 = 32;
     let h: u32 = 32;
     let rgb = synth_rgb(w, h, 0xC1AB_BABE);
-    let desc = PixelDescriptor::RGB8_SRGB.with_primaries(zenpixels::ColorPrimaries::DisplayP3);
-    let s = PixelSlice::new(&rgb, w, h, (w * 3) as usize, desc).unwrap();
+    let desc = PixelFormat::RGB8_DISPLAY_P3;
+    let s = PixelView::new(&rgb, w, h, (w * 3) as usize, &desc).unwrap();
     let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::Variance));
     let r = crate::analyze_features(s, &q).expect("Display P3 must be accepted");
     assert!(r.get_f32(AnalysisFeature::Variance).unwrap() > 0.0);
@@ -2337,12 +2387,12 @@ fn wide_gamut_rgba_f32_linear_runs_without_error() {
         px[8..12].copy_from_slice(&b.to_le_bytes());
         px[12..16].copy_from_slice(&a.to_le_bytes());
     }
-    let s = PixelSlice::new(
+    let s = PixelView::new(
         &buf,
         w,
         h,
         (w * 16) as usize,
-        PixelDescriptor::RGBAF32_LINEAR,
+        &zenpixels::formats::RGBAF32_LINEAR,
     )
     .unwrap();
     let q = AnalysisQuery::new(
@@ -2385,8 +2435,10 @@ fn hdr_signal_survives_via_tier_depth_when_rowstream_would_clip() {
         px[4..8].copy_from_slice(&signal);
         px[8..12].copy_from_slice(&signal);
     }
-    let desc = PixelDescriptor::RGBF32_LINEAR.with_transfer(zenpixels::TransferFunction::Pq);
-    let s = PixelSlice::new(&buf, w, h, (w * 12) as usize, desc).unwrap();
+    let desc = PixelFormat::RGBF32_LINEAR
+        .with_transfer(zenpixels::Transfer::Pq)
+        .unwrap();
+    let s = PixelView::new(&buf, w, h, (w * 12) as usize, &desc).unwrap();
 
     // Request both an SDR-calibrated feature and the depth-tier
     // signals — the SDR feature is whatever it ends up being post-
@@ -2432,7 +2484,7 @@ fn sdr_srgb_does_not_trip_hdr_present() {
     use crate::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
 
     let buf = vec![255u8; 32 * 32 * 3];
-    let s = PixelSlice::new(&buf, 32, 32, 32 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&buf, 32, 32, 32 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let q = AnalysisQuery::new(
         FeatureSet::just(AnalysisFeature::HdrPresent)
             .with(AnalysisFeature::HdrHeadroomStops)
@@ -2471,12 +2523,14 @@ fn perf_strip_alpha_vs_convert() {
         px[3] = 0xFF;
     }
 
-    let s_rgb = PixelSlice::new(&rgb, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s_rgb =
+        PixelView::new(&rgb, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap();
     let _ = crate::analyze_features(s_rgb, &q).unwrap(); // warmup
 
     let mut rgb8_us = Vec::with_capacity(5);
     for _ in 0..5 {
-        let s = PixelSlice::new(&rgb, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+        let s =
+            PixelView::new(&rgb, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap();
         let t0 = Instant::now();
         let _ = crate::analyze_features(s, &q).unwrap();
         rgb8_us.push(t0.elapsed().as_micros() as u64);
@@ -2485,8 +2539,14 @@ fn perf_strip_alpha_vs_convert() {
 
     let mut rgba8_us = Vec::with_capacity(5);
     for _ in 0..5 {
-        let s =
-            PixelSlice::new(&rgba, w, h, (w * 4) as usize, PixelDescriptor::RGBA8_SRGB).unwrap();
+        let s = PixelView::new(
+            &rgba,
+            w,
+            h,
+            (w * 4) as usize,
+            &zenpixels::formats::RGBA8_SRGB,
+        )
+        .unwrap();
         let t0 = Instant::now();
         let _ = crate::analyze_features(s, &q).unwrap();
         rgba8_us.push(t0.elapsed().as_micros() as u64);
@@ -2556,7 +2616,14 @@ fn gradient_fraction_high_for_smooth_low_for_noise() {
             grad[i + 2] = v;
         }
     }
-    let s = PixelSlice::new(&grad, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(
+        &grad,
+        w,
+        h,
+        (w * 3) as usize,
+        &zenpixels::formats::RGB8_SRGB,
+    )
+    .unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let g_grad = r.get_f32(AnalysisFeature::GradientFraction).unwrap();
     assert!(g_grad > 0.5, "smooth gradient ⇒ > 0.5, got {g_grad}");
@@ -2568,7 +2635,14 @@ fn gradient_fraction_high_for_smooth_low_for_noise() {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
         *px = (state >> 24) as u8;
     }
-    let s = PixelSlice::new(&noise, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(
+        &noise,
+        w,
+        h,
+        (w * 3) as usize,
+        &zenpixels::formats::RGB8_SRGB,
+    )
+    .unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let g_noise = r.get_f32(AnalysisFeature::GradientFraction).unwrap();
     assert!(g_noise < 0.2, "pure noise ⇒ < 0.2, got {g_noise}");
@@ -2604,10 +2678,10 @@ fn gamut_coverage_one_for_srgb_pixels_in_rec2020_container() {
         px[4..8].copy_from_slice(&half);
         px[8..12].copy_from_slice(&half);
     }
-    let desc = PixelDescriptor::RGBF32_LINEAR
-        .with_transfer(zenpixels::TransferFunction::Linear)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020);
-    let s = PixelSlice::new(&buf, 16, 16, 16 * 12, desc).unwrap();
+    let desc = PixelFormat::RGBF32_LINEAR
+        .with_primaries(zenpixels::Primaries::Bt2020)
+        .unwrap();
+    let s = PixelView::new(&buf, 16, 16, 16 * 12, &desc).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     assert!(
         (r.get_f32(AnalysisFeature::GamutCoverageSrgb).unwrap() - 1.0).abs() < 1e-6,
@@ -2642,10 +2716,10 @@ fn gamut_coverage_zero_for_saturated_rec2020_green() {
         px[4..8].copy_from_slice(&one);
         px[8..12].copy_from_slice(&zero);
     }
-    let desc = PixelDescriptor::RGBF32_LINEAR
-        .with_transfer(zenpixels::TransferFunction::Linear)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020);
-    let s = PixelSlice::new(&buf, 16, 16, 16 * 12, desc).unwrap();
+    let desc = PixelFormat::RGBF32_LINEAR
+        .with_primaries(zenpixels::Primaries::Bt2020)
+        .unwrap();
+    let s = PixelView::new(&buf, 16, 16, 16 * 12, &desc).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let cov = r.get_f32(AnalysisFeature::GamutCoverageSrgb).unwrap();
     assert!(
@@ -2663,7 +2737,7 @@ fn noise_floor_low_for_solid_high_for_pure_noise() {
     let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::NoiseFloorY));
 
     let solid = vec![128u8; 64 * 64 * 3];
-    let s = PixelSlice::new(&solid, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&solid, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let nf_solid = r.get_f32(AnalysisFeature::NoiseFloorY).unwrap();
     assert!(nf_solid < 0.05, "solid ⇒ ~0, got {nf_solid}");
@@ -2675,7 +2749,7 @@ fn noise_floor_low_for_solid_high_for_pure_noise() {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
         *px = (state >> 24) as u8;
     }
-    let s = PixelSlice::new(&noise, 256, 256, 256 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&noise, 256, 256, 256 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let nf_noise = r.get_f32(AnalysisFeature::NoiseFloorY).unwrap();
     assert!(
@@ -2693,7 +2767,7 @@ fn aq_map_std_low_for_uniform_high_for_heterogeneous() {
     let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::AqMapStd));
 
     let solid = vec![128u8; 64 * 64 * 3];
-    let s = PixelSlice::new(&solid, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&solid, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let std_solid = r.get_f32(AnalysisFeature::AqMapStd).unwrap();
     assert!(std_solid < 0.1, "solid ⇒ near 0, got {std_solid}");
@@ -2711,7 +2785,7 @@ fn aq_map_std_low_for_uniform_high_for_heterogeneous() {
             mixed[i + 2] = v;
         }
     }
-    let s = PixelSlice::new(&mixed, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&mixed, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let std_mixed = r.get_f32(AnalysisFeature::AqMapStd).unwrap();
     assert!(
@@ -2746,7 +2820,7 @@ fn skin_tone_fraction_fires_on_skin_colored_pixels_zero_on_neutral() {
             px[1] = rgb[1];
             px[2] = rgb[2];
         }
-        let s = PixelSlice::new(&buf, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+        let s = PixelView::new(&buf, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
         let r = crate::analyze_features(s, &q).unwrap();
         let f = r.get_f32(AnalysisFeature::SkinToneFraction).unwrap();
         assert!(
@@ -2758,7 +2832,7 @@ fn skin_tone_fraction_fires_on_skin_colored_pixels_zero_on_neutral() {
 
     // Pure neutral grey: Cb = Cr = 128 — outside Cr [133, 173], so 0.
     let neutral = vec![128u8; 64 * 64 * 3];
-    let s = PixelSlice::new(&neutral, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&neutral, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let f = r.get_f32(AnalysisFeature::SkinToneFraction).unwrap();
     assert!(f < 0.01, "neutral grey ⇒ ~0.0, got {f}");
@@ -2770,7 +2844,7 @@ fn skin_tone_fraction_fires_on_skin_colored_pixels_zero_on_neutral() {
         px[1] = 0;
         px[2] = 255;
     }
-    let s = PixelSlice::new(&blue, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&blue, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let f = r.get_f32(AnalysisFeature::SkinToneFraction).unwrap();
     assert!(f < 0.01, "saturated blue ⇒ ~0.0, got {f}");
@@ -2797,7 +2871,7 @@ fn edge_slope_stdev_low_for_uniform_high_for_varied_edges() {
             uniform[off + 2] = v;
         }
     }
-    let s = PixelSlice::new(&uniform, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&uniform, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let e = r.get_f32(AnalysisFeature::EdgeSlopeStdev).unwrap();
     assert!(e < 5.0, "uniform bands should have low stddev, got {e}");
@@ -2820,7 +2894,7 @@ fn edge_slope_stdev_low_for_uniform_high_for_varied_edges() {
             mixed[off + 2] = v;
         }
     }
-    let s = PixelSlice::new(&mixed, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&mixed, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let e = r.get_f32(AnalysisFeature::EdgeSlopeStdev).unwrap();
     assert!(
@@ -2837,7 +2911,7 @@ fn grayscale_score_one_for_neutral_image_zero_for_saturated() {
     let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::GrayscaleScore));
 
     let neutral = vec![128u8; 64 * 64 * 3];
-    let s = PixelSlice::new(&neutral, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&neutral, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let g = r.get_f32(AnalysisFeature::GrayscaleScore).unwrap();
     assert!(g > 0.99, "neutral image ⇒ near 1.0, got {g}");
@@ -2849,7 +2923,7 @@ fn grayscale_score_one_for_neutral_image_zero_for_saturated() {
         px[1] = 0;
         px[2] = 0;
     }
-    let s2 = PixelSlice::new(&sat, 64, 64, 64 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s2 = PixelView::new(&sat, 64, 64, 64 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r2 = crate::analyze_features(s2, &q).unwrap();
     let g2 = r2.get_f32(AnalysisFeature::GrayscaleScore).unwrap();
     assert!(g2 < 0.01, "saturated colour ⇒ near 0.0, got {g2}");
@@ -2873,7 +2947,7 @@ fn effective_bit_depth_distinguishes_u8_promoted_from_genuine_u16() {
         let u = (v as u16) * 257;
         px.copy_from_slice(&u.to_le_bytes());
     }
-    let s8 = PixelSlice::new(&buf8, 16, 16, 16 * 6, PixelDescriptor::RGB16_SRGB).unwrap();
+    let s8 = PixelView::new(&buf8, 16, 16, 16 * 6, &zenpixels::formats::RGB16_SRGB).unwrap();
     let r8 = crate::analyze_features(s8, &q).unwrap();
     assert_eq!(
         r8.get(AnalysisFeature::EffectiveBitDepth)
@@ -2889,7 +2963,7 @@ fn effective_bit_depth_distinguishes_u8_promoted_from_genuine_u16() {
         let u = (state & 0xFFFF) as u16;
         px.copy_from_slice(&u.to_le_bytes());
     }
-    let s16 = PixelSlice::new(&buf16, 64, 64, 64 * 6, PixelDescriptor::RGB16_SRGB).unwrap();
+    let s16 = PixelView::new(&buf16, 64, 64, 64 * 6, &zenpixels::formats::RGB16_SRGB).unwrap();
     let r16 = crate::analyze_features(s16, &q).unwrap();
     let depth = r16
         .get(AnalysisFeature::EffectiveBitDepth)
@@ -2945,7 +3019,7 @@ fn pr116_review_cr_diff_no_overflow_on_saturated_chroma_columns() {
             }
         }
     }
-    let s = PixelSlice::new(&buf16, 16, 8, 16 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&buf16, 16, 8, 16 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r16 = crate::analyze_features(s, &q).unwrap();
     let p16 = r16.get_f32(AnalysisFeature::CrPeakSharpness).unwrap();
 
@@ -2968,7 +3042,7 @@ fn pr116_review_cr_diff_no_overflow_on_saturated_chroma_columns() {
             }
         }
     }
-    let s = PixelSlice::new(&buf11, 11, 8, 11 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&buf11, 11, 8, 11 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r11 = crate::analyze_features(s, &q).unwrap();
     let p11 = r11.get_f32(AnalysisFeature::CrPeakSharpness).unwrap();
 
@@ -3021,7 +3095,7 @@ fn pr116_review_chroma_gradients_counted_in_scalar_tail() {
     let q = AnalysisQuery::new(
         FeatureSet::just(AnalysisFeature::CbSharpness).with(AnalysisFeature::CrSharpness),
     );
-    let s = PixelSlice::new(&buf, 11, 8, 11 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let s = PixelView::new(&buf, 11, 8, 11 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let r = crate::analyze_features(s, &q).unwrap();
     let cb = r.get_f32(AnalysisFeature::CbSharpness).unwrap();
     let cr = r.get_f32(AnalysisFeature::CrSharpness).unwrap();
@@ -3066,13 +3140,13 @@ fn wide_gamut_luma_histogram_lands_in_different_bin_than_srgb() {
         px[2] = 0;
     }
     for &p in &[
-        zenpixels::ColorPrimaries::Bt709,
-        zenpixels::ColorPrimaries::Bt2020,
-        zenpixels::ColorPrimaries::DisplayP3,
-        zenpixels::ColorPrimaries::AdobeRgb,
+        zenpixels::Primaries::Bt709,
+        zenpixels::Primaries::Bt2020,
+        zenpixels::Primaries::DisplayP3,
+        zenpixels::Primaries::AdobeRgb,
     ] {
-        let desc = PixelDescriptor::RGB8_SRGB.with_primaries(p);
-        let s = PixelSlice::new(&buf, 64, 64, 64 * 3, desc).unwrap();
+        let desc = PixelFormat::RGB8_SRGB.with_primaries(p).unwrap();
+        let s = PixelView::new(&buf, 64, 64, 64 * 3, &desc).unwrap();
         let r = crate::analyze_features(s, &q).unwrap();
         let v = r.get_f32(AnalysisFeature::Variance).unwrap();
         assert!(v < 0.5, "{p:?}: solid green variance = {v}");
@@ -3096,46 +3170,49 @@ fn wide_gamut_luma_histogram_lands_in_different_bin_than_srgb() {
 mod sanity_matrix {
     use super::*;
     use crate::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
-    use zenpixels::{ChannelType, ColorPrimaries, TransferFunction};
+    use zenpixels::{AlphaMode, HlgMode, PixelFormat, Primaries, SampleType, Transfer};
 
     /// Encode a single sample of each channel type. `value` is the
     /// normalized signal in `[0, 1]` for U8/U16/F32; for HDR transfers
     /// (PQ/HLG) the caller chooses what fraction of full-range to use.
-    fn encode_sample(ch: ChannelType, value: f32, dst: &mut Vec<u8>) {
+    fn encode_sample(ch: SampleType, value: f32, dst: &mut Vec<u8>) {
         let v = value.clamp(0.0, 1.0);
         match ch {
-            ChannelType::U8 => dst.push((v * 255.0 + 0.5) as u8),
-            ChannelType::U16 => {
+            SampleType::U8 => dst.push((v * 255.0 + 0.5) as u8),
+            SampleType::U16 => {
                 let u = (v * 65535.0 + 0.5) as u16;
                 dst.extend_from_slice(&u.to_le_bytes());
             }
-            ChannelType::F32 => dst.extend_from_slice(&value.to_le_bytes()),
+            SampleType::F32 => dst.extend_from_slice(&value.to_le_bytes()),
             _ => {}
         }
     }
 
     fn descriptor_for(
-        ch: ChannelType,
-        transfer: TransferFunction,
-        primaries: ColorPrimaries,
+        ch: SampleType,
+        transfer: Transfer,
+        primaries: Primaries,
         with_alpha: bool,
-    ) -> PixelDescriptor {
+    ) -> PixelFormat {
         let base = match (ch, with_alpha) {
-            (ChannelType::U8, false) => PixelDescriptor::RGB8_SRGB,
-            (ChannelType::U8, true) => PixelDescriptor::RGBA8_SRGB,
-            (ChannelType::U16, false) => PixelDescriptor::RGB16_SRGB,
-            (ChannelType::U16, true) => PixelDescriptor::RGBA16_SRGB,
-            (ChannelType::F32, false) => PixelDescriptor::RGBF32_LINEAR,
-            (ChannelType::F32, true) => PixelDescriptor::RGBAF32_LINEAR,
-            _ => PixelDescriptor::RGB8_SRGB,
+            (SampleType::U8, false) => PixelFormat::RGB8_SRGB,
+            (SampleType::U8, true) => PixelFormat::RGBA8_SRGB,
+            (SampleType::U16, false) => PixelFormat::RGB16_SRGB,
+            (SampleType::U16, true) => PixelFormat::RGBA16_SRGB,
+            (SampleType::F32, false) => PixelFormat::RGBF32_LINEAR,
+            (SampleType::F32, true) => PixelFormat::RGBAF32_LINEAR,
+            _ => PixelFormat::RGB8_SRGB,
         };
-        base.with_transfer(transfer).with_primaries(primaries)
+        base.with_transfer(transfer)
+            .unwrap()
+            .with_primaries(primaries)
+            .unwrap()
     }
 
     /// Build a buffer of `w * h` pixels, each holding the supplied
     /// signal-domain channel values. Caller picks whether to add
     /// alpha; alpha is always 1.0 (fully opaque).
-    fn build_image(ch: ChannelType, with_alpha: bool, w: u32, h: u32, rgb: [f32; 3]) -> Vec<u8> {
+    fn build_image(ch: SampleType, with_alpha: bool, w: u32, h: u32, rgb: [f32; 3]) -> Vec<u8> {
         let channels = if with_alpha { 4 } else { 3 };
         let cap = (w * h) as usize * channels * ch.byte_size();
         let mut buf = Vec::with_capacity(cap);
@@ -3150,22 +3227,22 @@ mod sanity_matrix {
         buf
     }
 
-    fn cross_product_descriptors() -> Vec<PixelDescriptor> {
+    fn cross_product_descriptors() -> Vec<PixelFormat> {
         let mut out = Vec::new();
-        for &ch in &[ChannelType::U8, ChannelType::U16, ChannelType::F32] {
+        for &ch in &[SampleType::U8, SampleType::U16, SampleType::F32] {
             for &tf in &[
-                TransferFunction::Srgb,
-                TransferFunction::Bt709,
-                TransferFunction::Linear,
-                TransferFunction::Gamma22,
-                TransferFunction::Pq,
-                TransferFunction::Hlg,
+                Transfer::Srgb,
+                Transfer::Bt709,
+                Transfer::Linear,
+                Transfer::Gamma22,
+                Transfer::Pq,
+                Transfer::Hlg(HlgMode::Scene),
             ] {
                 for &cp in &[
-                    ColorPrimaries::Bt709,
-                    ColorPrimaries::DisplayP3,
-                    ColorPrimaries::Bt2020,
-                    ColorPrimaries::AdobeRgb,
+                    Primaries::Bt709,
+                    Primaries::DisplayP3,
+                    Primaries::Bt2020,
+                    Primaries::AdobeRgb,
                 ] {
                     for with_alpha in [false, true] {
                         out.push(descriptor_for(ch, tf, cp, with_alpha));
@@ -3188,35 +3265,21 @@ mod sanity_matrix {
         let mut count: usize = 0;
         for desc in cross_product_descriptors() {
             let buf = build_image(
-                desc.channel_type(),
-                desc.alpha().is_some(),
+                desc.layout().sample(),
+                desc.color().alpha() != AlphaMode::None,
                 w,
                 h,
                 [0.5, 0.5, 0.5],
             );
-            let stride = (w as usize) * desc.layout().channels() * desc.channel_type().byte_size();
-            let slice = PixelSlice::new(&buf, w, h, stride, desc)
+            let stride = (w as usize) * desc.layout().bytes_per_pixel();
+            let slice = PixelView::new(&buf, w, h, stride, &desc)
                 .unwrap_or_else(|e| panic!("PixelSlice::new failed for {desc:?}: {e:?}"));
             let r = crate::analyze_features(slice, &q)
                 .unwrap_or_else(|e| panic!("analyze_features failed for {desc:?}: {e:?}"));
             assert_eq!(r.geometry().width(), w);
             assert_eq!(r.geometry().height(), h);
             // source_descriptor round-trip — codecs depend on this.
-            assert_eq!(
-                r.source_descriptor().format,
-                desc.format,
-                "format round-trip for {desc:?}"
-            );
-            assert_eq!(
-                r.source_descriptor().transfer(),
-                desc.transfer(),
-                "transfer round-trip for {desc:?}"
-            );
-            assert_eq!(
-                r.source_descriptor().primaries,
-                desc.primaries,
-                "primaries round-trip for {desc:?}"
-            );
+            assert_eq!(r.source_format(), &desc, "format round-trip for {desc:?}");
             // Variance is always computed (Tier 1 always-on).
             assert!(
                 r.get(AnalysisFeature::Variance).is_some(),
@@ -3238,40 +3301,26 @@ mod sanity_matrix {
             FeatureSet::just(AnalysisFeature::HdrPresent).with(AnalysisFeature::PeakLuminanceNits),
         );
 
-        let cases: &[(TransferFunction, bool, &str)] = &[
-            (
-                TransferFunction::Srgb,
-                false,
-                "Srgb full = SDR display peak",
-            ),
-            (
-                TransferFunction::Bt709,
-                false,
-                "Bt709 full = SDR display peak",
-            ),
-            (
-                TransferFunction::Gamma22,
-                false,
-                "Gamma22 full = SDR display peak",
-            ),
-            (TransferFunction::Linear, true, "Linear above 80 nits = HDR"),
-            (TransferFunction::Pq, true, "PQ saturated = HDR"),
-            (TransferFunction::Hlg, true, "HLG saturated = HDR"),
+        let cases: &[(Transfer, bool, &str)] = &[
+            (Transfer::Srgb, false, "Srgb full = SDR display peak"),
+            (Transfer::Bt709, false, "Bt709 full = SDR display peak"),
+            (Transfer::Gamma22, false, "Gamma22 full = SDR display peak"),
+            (Transfer::Linear, true, "Linear above 80 nits = HDR"),
+            (Transfer::Pq, true, "PQ saturated = HDR"),
+            (Transfer::Hlg(HlgMode::Scene), true, "HLG saturated = HDR"),
         ];
         for &(tf, expected_hdr, label) in cases {
-            let desc = PixelDescriptor::RGBF32_LINEAR
-                .with_transfer(tf)
-                .with_primaries(ColorPrimaries::Bt709);
+            let desc = PixelFormat::RGBF32_LINEAR.with_transfer(tf).unwrap();
             // Choose signal near full-scale. For PQ this is ~10000
             // nits; for HLG ~1000; for Linear ~80 (which is *not*
             // above SDR threshold), so use 5.0 to push linear above.
-            let signal = if matches!(tf, TransferFunction::Linear) {
+            let signal = if matches!(tf, Transfer::Linear) {
                 5.0
             } else {
                 1.0
             };
-            let buf = build_image(ChannelType::F32, false, 16, 16, [signal, signal, signal]);
-            let slice = PixelSlice::new(&buf, 16, 16, 16 * 12, desc).unwrap();
+            let buf = build_image(SampleType::F32, false, 16, 16, [signal, signal, signal]);
+            let slice = PixelView::new(&buf, 16, 16, 16 * 12, &desc).unwrap();
             let r = crate::analyze_features(slice, &q).unwrap();
             let hdr = r
                 .get(AnalysisFeature::HdrPresent)
@@ -3293,32 +3342,32 @@ mod sanity_matrix {
         // — the u16 probe is exercised separately.
         let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::EffectiveBitDepth));
         for desc in cross_product_descriptors() {
-            if matches!(desc.channel_type(), ChannelType::U16) {
+            if matches!(desc.layout().sample(), SampleType::U16) {
                 continue; // probed separately
             }
             let buf = build_image(
-                desc.channel_type(),
-                desc.alpha().is_some(),
+                desc.layout().sample(),
+                desc.color().alpha() != AlphaMode::None,
                 8,
                 8,
                 [0.5, 0.5, 0.5],
             );
-            let stride = 8 * desc.layout().channels() * desc.channel_type().byte_size();
-            let slice = PixelSlice::new(&buf, 8, 8, stride, desc).unwrap();
+            let stride = 8 * desc.layout().bytes_per_pixel();
+            let slice = PixelView::new(&buf, 8, 8, stride, &desc).unwrap();
             let r = crate::analyze_features(slice, &q).unwrap();
             let depth = r
                 .get(AnalysisFeature::EffectiveBitDepth)
                 .and_then(|v| v.as_u32())
                 .unwrap();
-            let expected = match desc.channel_type() {
-                ChannelType::U8 => 8,
-                ChannelType::F32 => 32,
+            let expected = match desc.layout().sample() {
+                SampleType::U8 => 8,
+                SampleType::F32 => 32,
                 _ => unreachable!(),
             };
             assert_eq!(
                 depth, expected,
                 "EffectiveBitDepth({:?}) = {depth} expected {expected}",
-                desc.format
+                desc
             );
         }
     }
@@ -3332,16 +3381,14 @@ mod sanity_matrix {
         // image can't produce.
         let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::WideGamutFraction));
         for &cp in &[
-            ColorPrimaries::Bt709,
-            ColorPrimaries::DisplayP3,
-            ColorPrimaries::Bt2020,
-            ColorPrimaries::AdobeRgb,
+            Primaries::Bt709,
+            Primaries::DisplayP3,
+            Primaries::Bt2020,
+            Primaries::AdobeRgb,
         ] {
-            let desc = PixelDescriptor::RGBF32_LINEAR
-                .with_transfer(TransferFunction::Linear)
-                .with_primaries(cp);
-            let buf = build_image(ChannelType::F32, false, 16, 16, [0.7, 0.5, 0.3]);
-            let slice = PixelSlice::new(&buf, 16, 16, 16 * 12, desc).unwrap();
+            let desc = PixelFormat::RGBF32_LINEAR.with_primaries(cp).unwrap();
+            let buf = build_image(SampleType::F32, false, 16, 16, [0.7, 0.5, 0.3]);
+            let slice = PixelView::new(&buf, 16, 16, 16 * 12, &desc).unwrap();
             let r = crate::analyze_features(slice, &q).unwrap();
             let frac = r.get_f32(AnalysisFeature::WideGamutFraction).unwrap();
             assert_eq!(
@@ -3360,11 +3407,11 @@ mod sanity_matrix {
             FeatureSet::just(AnalysisFeature::WideGamutFraction)
                 .with(AnalysisFeature::WideGamutPeak),
         );
-        let desc = PixelDescriptor::RGBF32_LINEAR
-            .with_transfer(TransferFunction::Linear)
-            .with_primaries(ColorPrimaries::Bt2020);
-        let buf = build_image(ChannelType::F32, false, 16, 16, [1.5, 1.5, 1.5]);
-        let slice = PixelSlice::new(&buf, 16, 16, 16 * 12, desc).unwrap();
+        let desc = PixelFormat::RGBF32_LINEAR
+            .with_primaries(Primaries::Bt2020)
+            .unwrap();
+        let buf = build_image(SampleType::F32, false, 16, 16, [1.5, 1.5, 1.5]);
+        let slice = PixelView::new(&buf, 16, 16, 16 * 12, &desc).unwrap();
         let r = crate::analyze_features(slice, &q).unwrap();
         assert!((r.get_f32(AnalysisFeature::WideGamutFraction).unwrap() - 1.0).abs() < 1e-6);
         assert!((r.get_f32(AnalysisFeature::WideGamutPeak).unwrap() - 1.5).abs() < 1e-3);
@@ -3375,18 +3422,16 @@ mod sanity_matrix {
         // RGBA8 has Straight alpha; that bit must survive into
         // AnalysisResults so codecs can decide whether to encode
         // alpha or treat the source as opaque.
-        let buf = build_image(ChannelType::U8, true, 16, 16, [0.5, 0.5, 0.5]);
-        let s = PixelSlice::new(&buf, 16, 16, 16 * 4, PixelDescriptor::RGBA8_SRGB).unwrap();
+        let buf = build_image(SampleType::U8, true, 16, 16, [0.5, 0.5, 0.5]);
+        let s = PixelView::new(&buf, 16, 16, 16 * 4, &zenpixels::formats::RGBA8_SRGB).unwrap();
         let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::AlphaPresent));
         let r = crate::analyze_features(s, &q).unwrap();
-        assert!(r.source_descriptor().alpha().is_some());
-        assert!(r.source_descriptor().may_have_transparency());
+        assert_eq!(r.source_format().color().alpha(), AlphaMode::Straight);
         // RGB8 has no alpha.
-        let buf = build_image(ChannelType::U8, false, 16, 16, [0.5, 0.5, 0.5]);
-        let s = PixelSlice::new(&buf, 16, 16, 16 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+        let buf = build_image(SampleType::U8, false, 16, 16, [0.5, 0.5, 0.5]);
+        let s = PixelView::new(&buf, 16, 16, 16 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
         let r = crate::analyze_features(s, &q).unwrap();
-        assert!(r.source_descriptor().alpha().is_none());
-        assert!(r.source_descriptor().is_opaque());
+        assert_eq!(r.source_format().color().alpha(), AlphaMode::None);
     }
 
     #[cfg(feature = "hdr")]
@@ -3397,19 +3442,13 @@ mod sanity_matrix {
         // any regression in the u16 probe under arbitrary transfer
         // / primaries combinations).
         let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::EffectiveBitDepth));
-        for &tf in &[
-            TransferFunction::Srgb,
-            TransferFunction::Linear,
-            TransferFunction::Pq,
-        ] {
-            for &cp in &[
-                ColorPrimaries::Bt709,
-                ColorPrimaries::DisplayP3,
-                ColorPrimaries::Bt2020,
-            ] {
-                let desc = PixelDescriptor::RGB16_SRGB
+        for &tf in &[Transfer::Srgb, Transfer::Linear, Transfer::Pq] {
+            for &cp in &[Primaries::Bt709, Primaries::DisplayP3, Primaries::Bt2020] {
+                let desc = PixelFormat::RGB16_SRGB
                     .with_transfer(tf)
-                    .with_primaries(cp);
+                    .unwrap()
+                    .with_primaries(cp)
+                    .unwrap();
                 // u8-promoted: very few distinct high bytes ⇒ probe → 8.
                 let mut buf = vec![0u8; 16 * 16 * 6];
                 for (i, px) in buf.chunks_exact_mut(2).enumerate() {
@@ -3417,7 +3456,7 @@ mod sanity_matrix {
                     let u = (v as u16) * 257;
                     px.copy_from_slice(&u.to_le_bytes());
                 }
-                let s = PixelSlice::new(&buf, 16, 16, 16 * 6, desc).unwrap();
+                let s = PixelView::new(&buf, 16, 16, 16 * 6, &desc).unwrap();
                 let r = crate::analyze_features(s, &q).unwrap();
                 let d = r
                     .get(AnalysisFeature::EffectiveBitDepth)
@@ -3443,9 +3482,9 @@ mod sanity_matrix {
 #[cfg(test)]
 mod sample_count_floor {
     use super::*;
-    use crate::PixelSlice;
     use crate::feature::{AnalysisFeature, AnalysisQuery, FeatureSet, RawAnalysis};
-    use zenpixels::PixelDescriptor;
+    use zenpixels::PixelFormat;
+    use zenpixels::PixelView;
 
     /// All percentile features that #49 gates. Read from this once
     /// rather than spelling the lists out at every assertion.
@@ -3491,7 +3530,7 @@ mod sample_count_floor {
     fn run_at(w: u32, h: u32, seed: u32) -> crate::feature::AnalysisResults {
         let rgb = synth_rgb(w, h, seed);
         let stride = (w as usize) * 3;
-        let slice = PixelSlice::new(&rgb, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+        let slice = PixelView::new(&rgb, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
         let q = AnalysisQuery::new(percentile_set());
         crate::analyze_features(slice, &q).unwrap()
     }
@@ -3506,7 +3545,7 @@ mod sample_count_floor {
         let (tiled, tw, th) = crate::mirror_tile_packed(&rgb, w, h, 3, 128)
             .expect("w/h non-zero and well within MIRROR_TILE_MAX_OUTPUT_BYTES in these tests");
         let stride = (tw as usize) * 3;
-        let slice = PixelSlice::new(&tiled, tw, th, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+        let slice = PixelView::new(&tiled, tw, th, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
         let q = AnalysisQuery::new(percentile_set());
         crate::analyze_features(slice, &q).unwrap()
     }
@@ -3565,8 +3604,8 @@ mod sample_count_floor {
             .with(AnalysisFeature::AqMapP50)
             .with(AnalysisFeature::AqMapP99);
         let geom = crate::feature::ImageGeometry::new(32, 32);
-        let descriptor = PixelDescriptor::RGB8_SRGB;
-        let r = raw.into_results(requested, geom, descriptor);
+        let descriptor = PixelFormat::RGB8_SRGB;
+        let r = raw.into_results(requested, geom, descriptor, None);
         assert!(
             r.get(AnalysisFeature::AqMapP50).is_none(),
             "NaN should drop out of results"
@@ -3696,7 +3735,7 @@ mod sample_count_floor {
         s = s.with(AnalysisFeature::QuantSurvivalUv);
         s = s.with(AnalysisFeature::LaplacianVariance);
         let rgb = synth_rgb(32, 32, 0);
-        let slice = PixelSlice::new(&rgb, 32, 32, 32 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+        let slice = PixelView::new(&rgb, 32, 32, 32 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
         let q = AnalysisQuery::new(s);
         let r = crate::analyze_features(slice, &q).unwrap();
         for f in &[
@@ -3773,8 +3812,8 @@ mod hvs {
         AnalysisQuery::new(s)
     }
 
-    fn make_slice<'a>(rgb: &'a [u8], w: u32, h: u32) -> PixelSlice<'a> {
-        PixelSlice::new(rgb, w, h, (w as usize) * 3, PixelDescriptor::RGB8_SRGB).unwrap()
+    fn make_slice<'a>(rgb: &'a [u8], w: u32, h: u32) -> PixelView<'a> {
+        PixelView::new(rgb, w, h, (w as usize) * 3, &zenpixels::formats::RGB8_SRGB).unwrap()
     }
 
     /// Flat-gray image: every pixel `(128, 128, 128)`. Chroma channels

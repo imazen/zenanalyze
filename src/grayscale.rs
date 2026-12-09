@@ -30,6 +30,9 @@ use archmage::autoversion;
 /// expected to deliver RGB8 (the analyzer always converts to that
 /// before tier dispatch — see `lib.rs::analyze_features_typed`).
 pub(crate) fn scan_strict_grayscale(stream: &mut RowStream<'_>) -> bool {
+    if stream.is_known_grayscale() {
+        return true;
+    }
     scan_strict_grayscale_impl(stream)
 }
 
@@ -81,11 +84,11 @@ fn scan_strict_grayscale_impl(stream: &mut RowStream<'_>) -> bool {
 mod tests {
     use super::*;
     use crate::row_stream::RowStream;
-    use zenpixels::{PixelDescriptor, PixelSlice};
+    use zenpixels::PixelView;
 
     fn analyze(buf: &[u8], w: u32, h: u32) -> bool {
         let stride = (w as usize) * 3;
-        let slice = PixelSlice::new(buf, w, h, stride, PixelDescriptor::RGB8_SRGB).unwrap();
+        let slice = PixelView::new(buf, w, h, stride, &zenpixels::formats::RGB8_SRGB).unwrap();
         let mut stream = RowStream::new(slice).unwrap();
         scan_strict_grayscale(&mut stream)
     }
@@ -149,5 +152,22 @@ mod tests {
         let mut buf = vec![100u8; 5 * 3];
         buf[7] = 99; // pixel 2's G channel
         assert!(!analyze(&buf, 5, 1));
+    }
+
+    #[test]
+    fn known_grayscale_short_circuits_in_o1() {
+        use zenpixels::SampleClaims;
+        let gray = vec![128u8; 16 * 16];
+        let v = PixelView::new(&gray, 16, 16, 16, &zenpixels::formats::GRAY8_SRGB).unwrap();
+        let mut stream = RowStream::new(v).unwrap();
+        assert!(scan_strict_grayscale(&mut stream));
+
+        // Caller-asserted all_grayscale claim short-circuits without scanning pixels.
+        let claimed = [10u8, 200, 50].repeat(16);
+        let v2 = PixelView::new(&claimed, 4, 4, 12, &zenpixels::formats::RGB8_SRGB)
+            .unwrap()
+            .with_assumed_claims(SampleClaims::NONE.with_all_grayscale(true));
+        let mut stream2 = RowStream::new(v2).unwrap();
+        assert!(scan_strict_grayscale(&mut stream2));
     }
 }

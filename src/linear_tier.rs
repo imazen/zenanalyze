@@ -12,7 +12,10 @@
 
 use crate::analyze_features;
 use crate::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::{
+    AlphaMode, ColorSpace, DiffuseWhite, PixelFormat, PixelView, Primaries, SampleLayout,
+    SignalRange, Transfer,
+};
 
 fn gray_ramp_rgb8(w: usize, h: usize, max_v: u8) -> Vec<u8> {
     let mut buf = vec![0u8; w * h * 3];
@@ -29,7 +32,7 @@ fn gray_ramp_rgb8(w: usize, h: usize, max_v: u8) -> Vec<u8> {
 }
 
 /// Variance under the diffuse-white-normalized linear-light path.
-fn linear_variance(slice: PixelSlice<'_>) -> f32 {
+fn linear_variance(slice: PixelView<'_>) -> f32 {
     let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::Variance)).with_linear_light(true);
     analyze_features(slice, &q)
         .unwrap()
@@ -38,7 +41,7 @@ fn linear_variance(slice: PixelSlice<'_>) -> f32 {
 }
 
 /// Variance under the default gamma path.
-fn gamma_variance(slice: PixelSlice<'_>) -> f32 {
+fn gamma_variance(slice: PixelView<'_>) -> f32 {
     let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::Variance));
     analyze_features(slice, &q)
         .unwrap()
@@ -57,8 +60,16 @@ fn gamma_variance(slice: PixelSlice<'_>) -> f32 {
 fn sdr_scores_same_under_linear_light_below_diffuse_white() {
     let (w, h) = (64usize, 64usize);
     let buf = gray_ramp_rgb8(w, h, 63);
-    let mk =
-        || PixelSlice::new(&buf, w as u32, h as u32, w * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let mk = || {
+        PixelView::new(
+            &buf,
+            w as u32,
+            h as u32,
+            w * 3,
+            &zenpixels::formats::RGB8_SRGB,
+        )
+        .unwrap()
+    };
     let lin = linear_variance(mk());
     let gamma = gamma_variance(mk());
     assert!(
@@ -81,7 +92,6 @@ fn sdr_scores_same_under_linear_light_below_diffuse_white() {
 #[test]
 fn linear_light_flag_changes_variance_for_hdr_superwhite() {
     use linear_srgb::default::linear_to_pq;
-    use zenpixels::TransferFunction;
 
     let (w, h) = (64u32, 64u32);
     let q = |nits: f32| (linear_to_pq(nits / 10000.0).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
@@ -95,14 +105,24 @@ fn linear_light_flag_changes_variance_for_hdr_superwhite() {
             }
         }
     }
-    let desc = PixelDescriptor::RGB16.with_transfer(TransferFunction::Pq);
+    let desc = PixelFormat::new(
+        SampleLayout::RGB16,
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    )
+    .unwrap();
     let var = |linear: bool| -> f32 {
         let mut q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::Variance));
         if linear {
             q = q.with_linear_light(true);
         }
         analyze_features(
-            PixelSlice::new(&buf, w, h, (w * 6) as usize, desc).unwrap(),
+            PixelView::new(&buf, w, h, (w * 6) as usize, &desc).unwrap(),
             &q,
         )
         .unwrap()
@@ -126,7 +146,6 @@ fn linear_light_flag_changes_variance_for_hdr_superwhite() {
 #[test]
 fn linear_light_moves_all_tiers_on_hdr_superwhite() {
     use linear_srgb::default::linear_to_pq;
-    use zenpixels::TransferFunction;
 
     let (w, h) = (128u32, 128u32);
     let q = |nits: f32| (linear_to_pq(nits / 10000.0).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
@@ -140,8 +159,18 @@ fn linear_light_moves_all_tiers_on_hdr_superwhite() {
             }
         }
     }
-    let desc = PixelDescriptor::RGB16.with_transfer(TransferFunction::Pq);
-    let mk = || PixelSlice::new(&buf, w, h, (w * 6) as usize, desc).unwrap();
+    let desc = PixelFormat::new(
+        SampleLayout::RGB16,
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    )
+    .unwrap();
+    let mk = || PixelView::new(&buf, w, h, (w * 6) as usize, &desc).unwrap();
     let g = analyze_features(mk(), &AnalysisQuery::new(FeatureSet::SUPPORTED)).unwrap();
     let l = analyze_features(
         mk(),
@@ -179,7 +208,7 @@ fn linear_light_moves_all_tiers_on_hdr_superwhite() {
 #[test]
 fn uniform_field_is_zero_variance() {
     let buf = vec![137u8; 40 * 40 * 3];
-    let slice = PixelSlice::new(&buf, 40, 40, 40 * 3, PixelDescriptor::RGB8_SRGB).unwrap();
+    let slice = PixelView::new(&buf, 40, 40, 40 * 3, &zenpixels::formats::RGB8_SRGB).unwrap();
     let lin = linear_variance(slice);
     assert!(lin.abs() < 1e-2, "uniform field variance ~0, got {lin}");
 }
@@ -189,7 +218,7 @@ fn uniform_field_is_zero_variance() {
 #[test]
 fn rgba8_supported() {
     let buf = vec![80u8; 32 * 32 * 4];
-    let slice = PixelSlice::new(&buf, 32, 32, 32 * 4, PixelDescriptor::RGBA8_SRGB).unwrap();
+    let slice = PixelView::new(&buf, 32, 32, 32 * 4, &zenpixels::formats::RGBA8_SRGB).unwrap();
     assert!(linear_variance(slice).is_finite());
 }
 
@@ -200,9 +229,6 @@ fn rgba8_supported() {
 #[test]
 fn honors_signaled_diffuse_white() {
     use linear_srgb::default::{linear_to_pq, srgb_to_linear};
-    use std::sync::Arc;
-    use zenpixels::hdr::DiffuseWhite;
-    use zenpixels::{ColorContext, TransferFunction};
 
     let (w, h) = (96u32, 64u32);
     let sdr = gray_ramp_rgb8(w as usize, h as usize, 200);
@@ -215,19 +241,29 @@ fn honors_signaled_diffuse_white() {
         })
         .collect();
     let pq_bytes: Vec<u8> = pq16.iter().flat_map(|&v| v.to_ne_bytes()).collect();
-    let hdr_desc = PixelDescriptor::RGB16.with_transfer(TransferFunction::Pq);
+    let hdr_desc = PixelFormat::new(
+        SampleLayout::RGB16,
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    )
+    .unwrap();
 
     let v_sdr = linear_variance(
-        PixelSlice::new(&sdr, w, h, (w * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap(),
+        PixelView::new(&sdr, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap(),
     );
-    let ctx = Arc::new(ColorContext::default().with_diffuse_white(DiffuseWhite::new(DW)));
+    let hdr_desc_signaled = hdr_desc
+        .clone()
+        .with_diffuse_white(DiffuseWhite::new_or_panic(DW));
     let v_signaled = linear_variance(
-        PixelSlice::new(&pq_bytes, w, h, (w * 6) as usize, hdr_desc)
-            .unwrap()
-            .with_color_context(ctx),
+        PixelView::new(&pq_bytes, w, h, (w * 6) as usize, &hdr_desc_signaled).unwrap(),
     );
     let v_default =
-        linear_variance(PixelSlice::new(&pq_bytes, w, h, (w * 6) as usize, hdr_desc).unwrap());
+        linear_variance(PixelView::new(&pq_bytes, w, h, (w * 6) as usize, &hdr_desc).unwrap());
     assert!(
         (v_sdr - v_signaled).abs() <= 0.10 * v_sdr.max(1.0),
         "signaled anchor must match SDR: signaled {v_signaled} vs sdr {v_sdr}"
@@ -246,7 +282,6 @@ fn honors_signaled_diffuse_white() {
 fn fetch_f32_preserves_superwhite_where_u8_clips() {
     use crate::row_stream::RowStream;
     use linear_srgb::default::linear_to_pq;
-    use zenpixels::TransferFunction;
 
     let (w, h) = (8u32, 2u32);
     // Each pixel sits at 2× the default diffuse-white (203 nits) in linear — above
@@ -254,8 +289,18 @@ fn fetch_f32_preserves_superwhite_where_u8_clips() {
     let above = 2.0 * 203.0 / 10000.0;
     let pix16 = (linear_to_pq(above).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
     let bytes: Vec<u8> = (0..(w * h * 3)).flat_map(|_| pix16.to_ne_bytes()).collect();
-    let desc = PixelDescriptor::RGB16.with_transfer(TransferFunction::Pq);
-    let mk = || PixelSlice::new(&bytes, w, h, (w * 6) as usize, desc).unwrap();
+    let desc = PixelFormat::new(
+        SampleLayout::RGB16,
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    )
+    .unwrap();
+    let mk = || PixelView::new(&bytes, w, h, (w * 6) as usize, &desc).unwrap();
 
     let mut f32row = vec![0f32; (w * 3) as usize];
     RowStream::new_normalized_linear(mk(), false)
@@ -282,7 +327,6 @@ fn fetch_f32_preserves_superwhite_where_u8_clips() {
 #[test]
 fn linear_light_variance_sees_superwhite_highlights() {
     use linear_srgb::default::linear_to_pq;
-    use zenpixels::TransferFunction;
 
     let (w, h) = (64u32, 64u32);
     // PQ16 image: left half at `lo` nits, right half at `hi` nits (gray, R=G=B).
@@ -300,12 +344,22 @@ fn linear_light_variance_sees_superwhite_highlights() {
         }
         buf
     };
-    let desc = PixelDescriptor::RGB16.with_transfer(TransferFunction::Pq);
+    let desc = PixelFormat::new(
+        SampleLayout::RGB16,
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    )
+    .unwrap();
     let lin_var = |buf: &[u8]| -> f32 {
         let q =
             AnalysisQuery::new(FeatureSet::just(AnalysisFeature::Variance)).with_linear_light(true);
         analyze_features(
-            PixelSlice::new(buf, w, h, (w * 6) as usize, desc).unwrap(),
+            PixelView::new(buf, w, h, (w * 6) as usize, &desc).unwrap(),
             &q,
         )
         .unwrap()
@@ -336,7 +390,6 @@ fn linear_light_variance_sees_superwhite_highlights() {
 #[test]
 fn diffuse_white_clip_flattens_superwhite() {
     use linear_srgb::default::linear_to_pq;
-    use zenpixels::TransferFunction;
 
     let (w, h) = (64u32, 64u32);
     let q = |nits: f32| (linear_to_pq(nits / 10000.0).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
@@ -350,13 +403,23 @@ fn diffuse_white_clip_flattens_superwhite() {
             }
         }
     }
-    let desc = PixelDescriptor::RGB16.with_transfer(TransferFunction::Pq);
+    let desc = PixelFormat::new(
+        SampleLayout::RGB16,
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    )
+    .unwrap();
     let var = |clip: bool| -> f32 {
         let q = AnalysisQuery::new(FeatureSet::just(AnalysisFeature::Variance))
             .with_linear_light(true)
             .with_diffuse_white_clip(clip);
         analyze_features(
-            PixelSlice::new(&buf, w, h, (w * 6) as usize, desc).unwrap(),
+            PixelView::new(&buf, w, h, (w * 6) as usize, &desc).unwrap(),
             &q,
         )
         .unwrap()

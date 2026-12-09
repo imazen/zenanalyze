@@ -25,7 +25,7 @@
 
 use zenanalyze::analyze_features;
 use zenanalyze::feature::{AnalysisFeature as AF, AnalysisQuery, FeatureSet};
-use zenpixels::{PixelDescriptor, PixelSlice, TransferFunction};
+use zenpixels::{PixelFormat, PixelView, Transfer};
 
 const W: u32 = 256;
 const H: u32 = 256;
@@ -47,7 +47,7 @@ fn make_u8() -> Vec<u8> {
     v
 }
 
-fn feats(slice: PixelSlice<'_>, cols: &[AF]) -> Vec<(AF, f32)> {
+fn feats(slice: PixelView<'_>, cols: &[AF]) -> Vec<(AF, f32)> {
     let q = AnalysisQuery::new(FeatureSet::SUPPORTED);
     let r = analyze_features(slice, &q).expect("analyze");
     cols.iter()
@@ -73,7 +73,14 @@ fn main() {
 
     let u8buf = make_u8();
     let a = feats(
-        PixelSlice::new(&u8buf, W, H, (W * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap(),
+        PixelView::new(
+            &u8buf,
+            W,
+            H,
+            (W * 3) as usize,
+            &zenpixels::formats::RGB8_SRGB,
+        )
+        .unwrap(),
         &cols,
     );
 
@@ -84,12 +91,12 @@ fn main() {
         .collect();
     let b_bytes: Vec<u8> = b_u16.iter().flat_map(|&v| v.to_ne_bytes()).collect();
     let b = feats(
-        PixelSlice::new(
+        PixelView::new(
             &b_bytes,
             W,
             H,
             (W * 6) as usize,
-            PixelDescriptor::RGB16_SRGB,
+            &zenpixels::formats::RGB16_SRGB,
         )
         .unwrap(),
         &cols,
@@ -105,12 +112,12 @@ fn main() {
         .collect();
     let c_bytes: Vec<u8> = c_u16.iter().flat_map(|&v| v.to_ne_bytes()).collect();
     let c = feats(
-        PixelSlice::new(
+        PixelView::new(
             &c_bytes,
             W,
             H,
             (W * 6) as usize,
-            PixelDescriptor::RGB16_SRGB,
+            &zenpixels::formats::RGB16_SRGB,
         )
         .unwrap(),
         &cols,
@@ -119,7 +126,14 @@ fn main() {
     // D: identical bytes to A, but tagged LINEAR (RGB8). If features == A, the
     // analyzer is transfer-blind (operates on code values, not linear light).
     let d = feats(
-        PixelSlice::new(&u8buf, W, H, (W * 3) as usize, PixelDescriptor::RGB8).unwrap(),
+        PixelView::new(
+            &u8buf,
+            W,
+            H,
+            (W * 3) as usize,
+            &zenpixels::formats::RGB8_SRGB,
+        )
+        .unwrap(),
         &cols,
     );
 
@@ -127,9 +141,11 @@ fn main() {
     // type. Confirms consistency holds for f32 too (narrows back to A's RGB8).
     let e_f32: Vec<f32> = u8buf.iter().map(|&c| c as f32 / 255.0).collect();
     let e_bytes: Vec<u8> = e_f32.iter().flat_map(|&v| v.to_ne_bytes()).collect();
-    let e_desc = PixelDescriptor::RGBF32.with_transfer(TransferFunction::Srgb);
+    let e_desc = PixelFormat::RGBF32_LINEAR
+        .with_transfer(Transfer::Srgb)
+        .unwrap();
     let e = feats(
-        PixelSlice::new(&e_bytes, W, H, (W * 12) as usize, e_desc).unwrap(),
+        PixelView::new(&e_bytes, W, H, (W * 12) as usize, &e_desc).unwrap(),
         &cols,
     );
 

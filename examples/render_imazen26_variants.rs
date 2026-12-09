@@ -34,7 +34,7 @@ use std::process::ExitCode;
 use std::thread;
 use zenanalyze::analyze_features_rgb8;
 use zenanalyze::feature::{AnalysisFeature, AnalysisQuery, FeatureSet, FeatureValue};
-use zenresize::{Filter, PixelDescriptor, ResizeConfig, Resizer};
+use zenresize::{Filter, PixelFormat, ResizeConfig, Resizer};
 
 struct Variant {
     image_path: PathBuf,
@@ -173,7 +173,7 @@ fn render_one(
         let cfg = ResizeConfig::builder(sw, sh, dw, dh)
             .filter(Filter::Mitchell)
             .resize_sharpen(sharpen)
-            .format(PixelDescriptor::RGB8_SRGB)
+            .format(PixelFormat::RGB8_SRGB)
             .build();
         Resizer::new(&cfg).resize(img.as_raw())
     };

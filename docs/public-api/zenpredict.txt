@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenpredict.txt 349 lines (supported surface) | zenpredict.features.txt 210 added (features: advanced,baking,experimental,generic-powf,simd,std) | zenpredict.internal.txt 40 lines (40 hidden + 0 excluded-feature)
+# files: zenpredict.txt 350 lines (supported surface) | zenpredict.features.txt 210 added (features: advanced,baking,experimental,generic-powf,simd,std) | zenpredict.internal.txt 40 lines (40 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -17,7 +17,7 @@
 #   inherent methods                           92
 #   struct fields                              80
 #   enum variants                              86
-#   trait roster entries (type × trait)        97
+#   trait roster entries (type × trait)       143
 #   auto-trait-complete types                  23
 #
 # per-module pub lines:
@@ -356,30 +356,31 @@ pub fn mask_at_least(&[f32], f32, &mut [bool]) [also: argmin]
 pub fn mask_at_most(&[f32], f32, &mut [bool]) [also: argmin]
 pub fn parse_knob_vetoes(&[u8]) -> core::result::Result<alloc::vec::Vec<KnobVeto<'_>>, PredictError>
 
-## trait impls (22 types)
+## trait impls (23 types)
 
-Activation: Clone, Copy, Debug, Eq, PartialEq
-EncodeMode: Clone, Copy, Debug, Eq, PartialEq
-FeatureBound: Clone, Copy, Debug, Default, PartialEq, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
-FeatureTransform: Clone, Copy, Debug, Default, Eq, PartialEq
-KnobVeto<'a>: Clone, Copy, Debug, PartialEq
-LayerView<'a>: Debug
-Metadata<'a>: Clone, Debug, Default
-MetadataEntry<'a>: Clone, Copy, Debug
-MetadataType: Clone, Copy, Debug, Eq, PartialEq
-Model: Debug
-PickerStrategy: Clone, Copy, Debug, Eq, PartialEq
-PredictError: Clone, Debug, Display, Eq, Error, PartialEq
-VetoOp: Clone, Copy, Debug, Eq, PartialEq
-WeightDtype: Clone, Copy, Debug, Eq, PartialEq
-WeightStorage<'a>: Debug
-argmin::AllowedMask<'a>: Clone, Copy, Debug
-argmin::ArgminOffsets<'a>: Clone, Copy, Debug, Default
-argmin::ScoreTransform: Clone, Copy, Debug, Default, Eq, PartialEq
-output_spec::OutputSpec: Clone, Copy, Debug, Default, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
-output_spec::OutputTransform: Clone, Copy, Debug, Default, Eq, PartialEq
-output_spec::OutputValue: Clone, Copy, Debug, PartialEq
-output_spec::SparseOverride: Clone, Copy, Debug, Default, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
+Activation: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+EncodeMode: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+FeatureBound: Clone, Copy, Debug, Default, Forget, Move, PartialEq, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
+FeatureTransform: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+KnobVeto<'a>: Clone, Copy, Debug, Forget, Move, PartialEq
+LayerView<'a>: Debug, Forget, Move
+Metadata<'a>: Clone, Debug, Default, Forget, Move
+MetadataEntry<'a>: Clone, Copy, Debug, Forget, Move
+MetadataType: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+Model: Debug, Forget, Move
+PickerStrategy: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+PredictError: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq
+Predictor<'a>: Forget, Move
+VetoOp: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+WeightDtype: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+WeightStorage<'a>: Debug, Forget, Move
+argmin::AllowedMask<'a>: Clone, Copy, Debug, Forget, Move
+argmin::ArgminOffsets<'a>: Clone, Copy, Debug, Default, Forget, Move
+argmin::ScoreTransform: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+output_spec::OutputSpec: Clone, Copy, Debug, Default, Forget, Move, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
+output_spec::OutputTransform: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+output_spec::OutputValue: Clone, Copy, Debug, Forget, Move, PartialEq
+output_spec::SparseOverride: Clone, Copy, Debug, Default, Forget, Move, bytemuck::pod::Pod, bytemuck::zeroable::Zeroable
 
 ## auto traits
 

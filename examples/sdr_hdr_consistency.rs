@@ -19,7 +19,7 @@
 use linear_srgb::default::{linear_to_pq, srgb_to_linear};
 use zenanalyze::analyze_features;
 use zenanalyze::feature::{AnalysisQuery, FeatureSet};
-use zenpixels::{PixelDescriptor, PixelSlice, TransferFunction};
+use zenpixels::{PixelFormat, PixelView, Transfer};
 
 const W: u32 = 192;
 const H: u32 = 128;
@@ -55,9 +55,9 @@ fn main() {
     let pq_bytes: Vec<u8> = pq16.iter().flat_map(|&v| v.to_ne_bytes()).collect();
 
     let mk_sdr =
-        || PixelSlice::new(&sdr, W, H, (W * 3) as usize, PixelDescriptor::RGB8_SRGB).unwrap();
-    let hdr_desc = PixelDescriptor::RGB16.with_transfer(TransferFunction::Pq);
-    let mk_hdr = || PixelSlice::new(&pq_bytes, W, H, (W * 6) as usize, hdr_desc).unwrap();
+        || PixelView::new(&sdr, W, H, (W * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap();
+    let hdr_desc = PixelFormat::RGB16_SRGB.with_transfer(Transfer::Pq).unwrap();
+    let mk_hdr = || PixelView::new(&pq_bytes, W, H, (W * 6) as usize, &hdr_desc).unwrap();
 
     let q = AnalysisQuery::new(FeatureSet::SUPPORTED).with_linear_light(true);
     let rs = analyze_features(mk_sdr(), &q).expect("sdr");

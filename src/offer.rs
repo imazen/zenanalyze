@@ -1,26 +1,28 @@
 //! Producing a [`zenanalyze_api::OwnedOffer`] from an analysis pass — the producer
 //! side of the version-unifying feature contract (gated by the `api` feature).
 //!
-//! [`extract_offer`] runs **one** analysis pass and bundles the result as a
+//! [`extract_offer`], [`extract_offer_view`], [`extract_offer_planar`], and
+//! [`extract_offer_signal`] run **one** analysis pass and bundle the result as a
 //! [`zenanalyze_api::OwnedOffer`]: every computed feature as a `name@hex8` qualified
 //! cell (its **code** version folded into the name) plus the per-offer
-//! [`Provenance`](zenanalyze_api::Provenance). The orchestrator runs one pass per
-//! `(config, framing)` group and hands the offer to every codec in the group; each
-//! codec negotiates with [`OwnedOffer::satisfies`](zenanalyze_api::OwnedOffer::satisfies)
-//! / [`reuse_for`](zenanalyze_api::OwnedOffer::reuse_for) — or, to lend one borrowed
-//! [`Offer`](zenanalyze_api::Offer) to many codecs zero-cost, materialize it once:
-//! `Offer::new(&owned.features().iter().map(OwnedFeatureResult::as_ref).collect::<Vec<_>>(), owned.provenance())`.
+//! [`Provenance`](zenanalyze_api::Provenance).
 //!
-//! The owned storage lives in the frozen `zenanalyze-api`; this module just maps an
-//! analysis result into it, folding `zenanalyze::feature_version_hash` into each
-//! qualified name via [`NamedFeature::fold_hash`](zenanalyze_api::NamedFeature::fold_hash).
+//! [`offer_for_request`], [`offer_for_request_view`], [`offer_for_request_planar`],
+//! and [`offer_for_request_signal`] answer a contract [`Request`] directly for the
+//! "my handed-down offer wasn't enough, scan it myself" path.
 
-use crate::feature::{AnalysisFeature, AnalysisQuery, FeatureSet, FeatureValue};
-use crate::versioning::{feature_version_hash, rgb8_srgb_descriptor_hash};
-use crate::{AnalyzeError, analyze_features_rgb8, analyzer_version, feature_name};
+use crate::feature::{AnalysisFeature, AnalysisQuery, AnalysisResults, FeatureSet, FeatureValue};
+use crate::versioning::{
+    descriptor_hash, feature_version_hash, planar_descriptor_hash, rgb8_srgb_descriptor_hash,
+};
+use crate::{
+    AnalyzeError, analyze_features, analyze_features_rgb8, analyze_planar, analyzer_version,
+    feature_name,
+};
 use zenanalyze_api::{
     NamedFeature, OwnedFeatureResult, OwnedOffer, Provenance, Request, Select, Value,
 };
+use zenpixels::{ImageSignalView, PixelView, PlanarView};
 
 /// Project zenanalyze's native [`FeatureValue`] onto the contract's [`Value`], preserving the
 /// exact type. Exhaustive in-crate — adding a `FeatureValue` variant forces a decision here on
@@ -34,30 +36,11 @@ fn to_api_value(v: FeatureValue) -> Value {
     }
 }
 
-/// Run **one** analysis pass for `query` over an RGB8 buffer and bundle it as an offerable
-/// [`zenanalyze_api::OwnedOffer`].
-///
-/// The offer carries exactly the features in `query.features()` that the pass computed AND
-/// that have a golden version row (unversioned features are omitted, so a consumer that
-/// needs them gets a miss and runs its own pass rather than a silent zero). Each feature's
-/// name is qualified with the folded ([`NamedFeature::fold_hash`]) `feature_version_hash` —
-/// its build-stable **code** version — so two analyzer versions whose math agrees produce
-/// the same qualified name and reuse across versions.
-///
-/// `descriptor_hash` is the value-affecting input framing
-/// ([`crate::versioning::descriptor_hash_of`], or
-/// [`crate::versioning::rgb8_srgb_descriptor_hash`] for the RGB8 fast path); it rides on the
-/// [`Provenance`] for the serialization blend gate, not the per-feature reuse key. `rgb.len()`
-/// must be `width * height * 3` (same contract as [`analyze_features_rgb8`]).
-#[must_use]
-pub fn extract_offer(
-    rgb: &[u8],
-    width: u32,
-    height: u32,
+fn results_to_offer(
+    results: &AnalysisResults,
     query: &AnalysisQuery,
     descriptor_hash: u64,
 ) -> OwnedOffer {
-    let results = analyze_features_rgb8(rgb, width, height, query);
     let mut cells = Vec::new();
     for feat in query.features().iter() {
         if let (Some(name), Some(version), Some(value)) = (
@@ -75,9 +58,57 @@ pub fn extract_offer(
     OwnedOffer::new(cells, provenance)
 }
 
+/// Run **one** analysis pass for `query` over a packed RGB8 buffer and bundle it
+/// as an offerable [`zenanalyze_api::OwnedOffer`].
+#[must_use]
+pub fn extract_offer(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    query: &AnalysisQuery,
+    descriptor_hash: u64,
+) -> OwnedOffer {
+    let results = analyze_features_rgb8(rgb, width, height, query);
+    results_to_offer(&results, query, descriptor_hash)
+}
+
+/// Run **one** analysis pass for `query` over any [`zenpixels::PixelView`] and
+/// bundle it as an offerable [`zenanalyze_api::OwnedOffer`], automatically
+/// deriving the framing digest via [`crate::versioning::descriptor_hash`].
+pub fn extract_offer_view(
+    view: PixelView<'_>,
+    query: &AnalysisQuery,
+) -> Result<OwnedOffer, AnalyzeError> {
+    let desc_hash = descriptor_hash(&view);
+    let results = analyze_features(view, query)?;
+    Ok(results_to_offer(&results, query, desc_hash))
+}
+
+/// Run **one** analysis pass for `query` over a [`zenpixels::PlanarView`] and
+/// bundle it as an offerable [`zenanalyze_api::OwnedOffer`], automatically
+/// deriving the framing digest via [`crate::versioning::planar_descriptor_hash`].
+pub fn extract_offer_planar(
+    planar: &PlanarView<'_>,
+    query: &AnalysisQuery,
+) -> Result<OwnedOffer, AnalyzeError> {
+    let desc_hash = planar_descriptor_hash(planar);
+    let results = analyze_planar(planar, query)?;
+    Ok(results_to_offer(&results, query, desc_hash))
+}
+
+/// Run **one** analysis pass for `query` over any [`zenpixels::ImageSignalView`]
+/// (packed or planar) and bundle it as an offerable [`zenanalyze_api::OwnedOffer`].
+pub fn extract_offer_signal(
+    signal: ImageSignalView<'_>,
+    query: &AnalysisQuery,
+) -> Result<OwnedOffer, AnalyzeError> {
+    match signal {
+        ImageSignalView::Packed(view) => extract_offer_view(view, query),
+        ImageSignalView::Planar(planar) => extract_offer_planar(&planar, query),
+    }
+}
+
 /// Resolve one bare feature name to a feature this build can actually extract.
-/// An error rather than a silent drop: a caller that asked for a column must get it or
-/// be told this build cannot produce it.
 fn supported_feature(name: &str) -> Result<AnalysisFeature, AnalyzeError> {
     let f = AnalysisFeature::from_name(name)
         .filter(|f| FeatureSet::SUPPORTED.contains(*f))
@@ -89,29 +120,46 @@ fn supported_feature(name: &str) -> Result<AnalysisFeature, AnalyzeError> {
     Ok(f)
 }
 
-/// Run one analysis pass answering a [`Request`] — the "my offer wasn't enough, scan it
-/// myself" path, in one call.
-///
-/// This is the **own-scan** half of the contract's flow. A codec first asks the offer the
-/// host gave it (`offer.satisfies(&req)` / `reuse_for`); when the answer is no, it calls
-/// this with the same [`Request`] and gets an [`OwnedOffer`] it can negotiate against
-/// identically. The `Request` → [`FeatureSet`] resolution lives here, once, so no consumer
-/// re-implements it.
-///
-/// The returned offer is stamped with this build's [`Provenance`], exactly as
-/// [`extract_offer`] does — so a value that came from here is indistinguishable in kind
-/// from one the host produced, and the two blend under the same `schema_hash` gate.
-///
-/// # Errors
-///
-/// - [`AnalyzeError::InvalidInput`] if `rgb.len() != width * height * 3`, a dimension is
-///   zero, the dimensions overflow, or the request names a feature this build cannot
-///   produce — including a [`Select::Features`] want whose code version does not match
-///   this build's (a version-pinned want MUST miss on a drift rather than silently take
-///   the local value; that miss is the safety property `Select::Features` exists for).
-/// - [`AnalyzeError::InvalidInput`] for a [`Select`] variant added to the contract after
-///   this build: `Select` is `#[non_exhaustive]`, and guessing at an unknown selector
-///   would violate "produce what was asked or say you cannot".
+/// Resolve a contract [`Request`] into a validated [`FeatureSet`] BEFORE
+/// touching pixels — an unmeetable ask is always an error.
+fn resolve_request_features(request: &Request<'_>) -> Result<FeatureSet, AnalyzeError> {
+    match request.select() {
+        Select::All => Ok(FeatureSet::SUPPORTED),
+        Select::Features(wants) => {
+            let mut set = FeatureSet::new();
+            for want in wants {
+                let f = supported_feature(want.name())?;
+                let full = feature_version_hash(f).ok_or_else(|| {
+                    AnalyzeError::InvalidInput(format!(
+                        "feature {:?} has no golden version row in this build",
+                        want.name()
+                    ))
+                })?;
+                if NamedFeature::fold_hash(full) != want.version_hash() {
+                    return Err(AnalyzeError::InvalidInput(format!(
+                        "feature {:?} drifted: this build is a different code version than \
+                         the pinned want",
+                        want.name()
+                    )));
+                }
+                set = set.with(f);
+            }
+            Ok(set)
+        }
+        Select::Names(names) => {
+            let mut set = FeatureSet::new();
+            for name in names {
+                set = set.with(supported_feature(name)?);
+            }
+            Ok(set)
+        }
+        _ => Err(AnalyzeError::InvalidInput(
+            "this zenanalyze build does not understand the requested Select variant".into(),
+        )),
+    }
+}
+
+/// Run one analysis pass answering a [`Request`] over a packed RGB8 buffer.
 ///
 /// ```no_run
 /// # #[cfg(feature = "api")] {
@@ -130,48 +178,7 @@ pub fn offer_for_request(
     height: u32,
     request: &Request<'_>,
 ) -> Result<OwnedOffer, AnalyzeError> {
-    // Resolve the ask to a FeatureSet BEFORE touching pixels — an unmeetable want is an
-    // error, never a pass whose offer quietly lacks a column.
-    let set = match request.select() {
-        Select::All => FeatureSet::SUPPORTED,
-        Select::Features(wants) => {
-            let mut set = FeatureSet::new();
-            for want in wants {
-                let f = supported_feature(want.name())?;
-                // A version-pinned want must match THIS build's code version exactly.
-                let full = feature_version_hash(f).ok_or_else(|| {
-                    AnalyzeError::InvalidInput(format!(
-                        "feature {:?} has no golden version row in this build",
-                        want.name()
-                    ))
-                })?;
-                if NamedFeature::fold_hash(full) != want.version_hash() {
-                    return Err(AnalyzeError::InvalidInput(format!(
-                        "feature {:?} drifted: this build is a different code version than \
-                         the pinned want",
-                        want.name()
-                    )));
-                }
-                set = set.with(f);
-            }
-            set
-        }
-        Select::Names(names) => {
-            let mut set = FeatureSet::new();
-            for name in names {
-                set = set.with(supported_feature(name)?);
-            }
-            set
-        }
-        // `Select` is `#[non_exhaustive]`: a selector added to the contract after this
-        // build can't be honored, and guessing would violate "produce it or say so".
-        _ => {
-            return Err(AnalyzeError::InvalidInput(
-                "this zenanalyze build does not understand the requested Select variant".into(),
-            ));
-        }
-    };
-
+    let set = resolve_request_features(request)?;
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(3))
@@ -182,7 +189,6 @@ pub fn offer_for_request(
             rgb.len()
         )));
     }
-
     let query = AnalysisQuery::new(set);
     Ok(extract_offer(
         rgb,
@@ -193,19 +199,61 @@ pub fn offer_for_request(
     ))
 }
 
+/// Run one analysis pass answering a [`Request`] over any [`zenpixels::PixelView`].
+pub fn offer_for_request_view(
+    view: PixelView<'_>,
+    request: &Request<'_>,
+) -> Result<OwnedOffer, AnalyzeError> {
+    let set = resolve_request_features(request)?;
+    if view.width() == 0 || view.height() == 0 {
+        return Err(AnalyzeError::InvalidInput(
+            "zero-dimension PixelView".into(),
+        ));
+    }
+    let query = AnalysisQuery::new(set);
+    extract_offer_view(view, &query)
+}
+
+/// Run one analysis pass answering a [`Request`] over a [`zenpixels::PlanarView`].
+pub fn offer_for_request_planar(
+    planar: &PlanarView<'_>,
+    request: &Request<'_>,
+) -> Result<OwnedOffer, AnalyzeError> {
+    let set = resolve_request_features(request)?;
+    if planar.width() == 0 || planar.height() == 0 {
+        return Err(AnalyzeError::InvalidInput(
+            "zero-dimension PlanarView".into(),
+        ));
+    }
+    let query = AnalysisQuery::new(set);
+    extract_offer_planar(planar, &query)
+}
+
+/// Run one analysis pass answering a [`Request`] over any [`zenpixels::ImageSignalView`].
+pub fn offer_for_request_signal(
+    signal: ImageSignalView<'_>,
+    request: &Request<'_>,
+) -> Result<OwnedOffer, AnalyzeError> {
+    match signal {
+        ImageSignalView::Packed(view) => offer_for_request_view(view, request),
+        ImageSignalView::Planar(planar) => offer_for_request_planar(&planar, request),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::versioning::feature_qualified_names;
     use zenanalyze_api::{Offer, Value};
+    use zenpixels::{
+        ChromaSiting, ColorSpace, MatrixCoefficients, PlanarBuf, PlaneBuf, PlaneFormat, PlaneRole,
+        SampleType, SignalRange,
+    };
 
     fn img(w: u32, h: u32) -> Vec<u8> {
         (0..w * h * 3).map(|i| (i % 251) as u8).collect()
     }
 
-    /// The whole contract end to end: zenanalyze runs a pass, lends an offer, and a
-    /// consumer's `Request` (built from the producer's own qualified names) reuses it —
-    /// exactly as the per-feature reuse key dictates.
     #[test]
     fn extract_offer_round_trips_through_reuse() {
         let (w, h) = (64u32, 64u32);
@@ -214,7 +262,6 @@ mod tests {
         );
         let owned = extract_offer(&img(w, h), w, h, &query, rgb8_srgb_descriptor_hash());
 
-        // The offer carries qualified names — `variance@<folded code version>`, etc.
         let variance_q = {
             let v = feature_version_hash(AnalysisFeature::Variance).unwrap();
             NamedFeature::qualified_for("variance", NamedFeature::fold_hash(v))
@@ -226,7 +273,6 @@ mod tests {
         assert!(owned.get("variance").is_some());
         assert_eq!(owned.get("variance").unwrap().qualified_name(), variance_q);
 
-        // A consumer requesting the SAME qualified names (subset, reordered) reuses, in order.
         let wants = [
             NamedFeature::parse(&edge_q).unwrap(),
             NamedFeature::parse(&variance_q).unwrap(),
@@ -238,10 +284,8 @@ mod tests {
             .expect("same version + coverage must reuse");
         assert_eq!(v.len(), 2);
 
-        // A want at a DIFFERENT code version (drift) ⇒ miss ⇒ own pass.
         let drift = [NamedFeature::parse("variance@ffffffff").unwrap()];
         assert!(!owned.satisfies(&Request::new(Select::Features(&drift))));
-        // A name the offer doesn't carry ⇒ miss, never a silent zero.
         let missing = [NamedFeature::parse(&variance_q).unwrap(), {
             let q = "noise_floor_y@00000000";
             NamedFeature::parse(q).unwrap()
@@ -253,24 +297,17 @@ mod tests {
         );
     }
 
-    /// The own-scan path: `offer_for_request` answers a contract `Request` directly, so a
-    /// codec whose handed-down offer wasn't enough re-scans with the SAME request object.
     #[test]
     fn offer_for_request_serves_the_own_scan_path() {
         let (w, h) = (32u32, 32u32);
 
-        // Version-agnostic ask (a threshold heuristic) — resolves and reuses.
         let names = ["variance", "edge_density"];
         let by_name = Request::new(Select::Names(&names));
         let offer = offer_for_request(&img(w, h), w, h, &by_name).expect("supported names extract");
         assert_eq!(offer.provenance().analyzer_version(), analyzer_version());
-        assert!(
-            offer.satisfies(&by_name),
-            "the own scan must cover its own ask"
-        );
+        assert!(offer.satisfies(&by_name));
         assert_eq!(offer.reuse_for(&by_name).map(|v| v.len()), Some(2));
 
-        // Version-pinned ask built from THIS build's own qualified names — reuses too.
         let pinned: Vec<_> = feature_qualified_names()
             .into_iter()
             .filter(|(_, q)| q.starts_with("variance@"))
@@ -284,8 +321,6 @@ mod tests {
         assert!(pinned_offer.satisfies(&pinned_req));
     }
 
-    /// An unmeetable ask and a malformed buffer are both errors — never an offer that
-    /// quietly lacks a requested column.
     #[test]
     fn offer_for_request_rejects_unmeetable_asks_and_bad_buffers() {
         let (w, h) = (16u32, 16u32);
@@ -295,8 +330,6 @@ mod tests {
             offer_for_request(&img(w, h), w, h, &Request::new(Select::Names(&unknown))).is_err()
         );
 
-        // Right name, wrong code version ⇒ a pinned want this build cannot honor. This miss
-        // is the whole safety property of `Select::Features`.
         let drift = [NamedFeature::parse("variance@ffffffff").unwrap()];
         assert!(
             offer_for_request(&img(w, h), w, h, &Request::new(Select::Features(&drift))).is_err()
@@ -309,8 +342,6 @@ mod tests {
         }
     }
 
-    /// The native value survives into the offer (a `u32`/`bool` feature isn't flattened to
-    /// f32), and the borrowed-`Offer` bridge works for the lend-to-many-codecs path.
     #[test]
     fn offer_preserves_native_values_and_lends_borrowed() {
         let (w, h) = (32u32, 32u32);
@@ -319,12 +350,10 @@ mod tests {
         );
         let owned = extract_offer(&img(w, h), w, h, &query, rgb8_srgb_descriptor_hash());
 
-        // pixel_count is a u32 feature — preserved natively, projected on demand.
         let pc = owned.get("pixel_count").expect("pixel_count present");
         assert_eq!(pc.value(), Value::U32(w * h));
         assert_eq!(pc.float(), (w * h) as f32);
 
-        // materialize one borrowed Offer and lend it (zero-cost for each codec after this).
         let cells: Vec<_> = owned
             .features()
             .iter()
@@ -336,5 +365,58 @@ mod tests {
             offer.get("variance").map(|f| f.value()),
             owned.get("variance").map(|f| f.value())
         );
+    }
+
+    #[test]
+    fn offer_producers_work_across_view_planar_and_signal() {
+        let (w, h) = (32u32, 32u32);
+        let rgb = img(w, h);
+        let view =
+            PixelView::new(&rgb, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap();
+        let names = ["variance", "edge_density", "pixel_count"];
+        let req = Request::new(Select::Names(&names));
+
+        let ov = offer_for_request_view(view.clone(), &req).unwrap();
+        let os = offer_for_request_signal(ImageSignalView::Packed(view), &req).unwrap();
+        assert_eq!(
+            ov.get("variance").unwrap().float(),
+            os.get("variance").unwrap().float()
+        );
+
+        let y = PlaneBuf::from_samples(
+            (0..w * h).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
+            w,
+            h,
+            PlaneFormat::new(PlaneRole::Y, SampleType::U8),
+        )
+        .unwrap();
+        let cb = PlaneBuf::from_samples(
+            vec![128u8; ((w / 2) * (h / 2)) as usize],
+            w / 2,
+            h / 2,
+            PlaneFormat::new(PlaneRole::Cb, SampleType::U8).with_subsampling_420(),
+        )
+        .unwrap();
+        let cr = PlaneBuf::from_samples(
+            vec![128u8; ((w / 2) * (h / 2)) as usize],
+            w / 2,
+            h / 2,
+            PlaneFormat::new(PlaneRole::Cr, SampleType::U8).with_subsampling_420(),
+        )
+        .unwrap();
+        let planar = PlanarBuf::new(w, h, vec![y, cb, cr])
+            .unwrap()
+            .with_color(ColorSpace::SRGB)
+            .with_matrix_coefficients(MatrixCoefficients::BT709)
+            .with_range_override(SignalRange::Full)
+            .with_chroma_siting(ChromaSiting::Left);
+        let pv = planar.as_view();
+        let op = offer_for_request_planar(&pv, &req).unwrap();
+        let ops = offer_for_request_signal(ImageSignalView::Planar(pv), &req).unwrap();
+        assert_eq!(
+            op.get("variance").unwrap().float(),
+            ops.get("variance").unwrap().float()
+        );
+        assert_eq!(op.get("pixel_count").unwrap().value(), Value::U32(w * h));
     }
 }
