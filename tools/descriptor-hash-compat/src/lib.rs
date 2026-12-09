@@ -76,13 +76,7 @@ mod tests {
                 for (alpha, old_alpha, order) in alphas {
                     let current = F::new(
                         SampleLayout::new(C::U8, order),
-                        ColorSpace::Rgb {
-                            primaries,
-                            transfer,
-                            range: SignalRange::Full,
-                            alpha,
-                            diffuse_white: None,
-                        },
+                        ColorSpace::rgb(primaries, transfer, SignalRange::Full, alpha, None),
                     )
                     .unwrap();
                     let mut previous = zenpixels_legacy::PixelDescriptor::RGB8_SRGB;
@@ -203,20 +197,9 @@ mod tests {
                                 continue;
                             }
                             let color = if gray {
-                                ColorSpace::Gray {
-                                    transfer,
-                                    range: SignalRange::Full,
-                                    alpha,
-                                    diffuse_white: None,
-                                }
+                                ColorSpace::gray(transfer, SignalRange::Full, alpha, None)
                             } else {
-                                ColorSpace::Rgb {
-                                    primaries: primary,
-                                    transfer,
-                                    range: SignalRange::Full,
-                                    alpha,
-                                    diffuse_white: None,
-                                }
+                                ColorSpace::rgb(primary, transfer, SignalRange::Full, alpha, None)
                             };
                             let current = F::new(SampleLayout::new(depth, layout), color).unwrap();
                             let wide_alpha = linear

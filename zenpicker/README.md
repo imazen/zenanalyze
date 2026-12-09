@@ -1,4 +1,4 @@
-# zenpicker [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenanalyze/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/zenanalyze/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenpicker?style=flat-square)](https://crates.io/crates/zenpicker) [![lib.rs](https://img.shields.io/crates/v/zenpicker?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenpicker) [![docs.rs](https://img.shields.io/docsrs/zenpicker?style=flat-square)](https://docs.rs/zenpicker) [![MSRV](https://img.shields.io/badge/MSRV-1.93-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field) [![license](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue?style=flat-square)](#license)
+# zenpicker [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenanalyze/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imazen/zenanalyze/actions/workflows/ci.yml) [![MSRV](https://img.shields.io/badge/MSRV-1.93-52525b?style=flat-square)](https://github.com/imazen/zenanalyze/blob/main/zenpicker/Cargo.toml) [![license](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue?style=flat-square)](#license)
 
 Cross-codec **family router**: given image features (a zenanalyze `Offer`) + a quality target + the formats you can emit, it picks the best of `{jpeg, webp, jxl, avif, png, gif}` — **one-shot, no trial encodes**. Per-codec pickers (separate ZNPR bakes shipped by each codec crate) then choose the config *within* the chosen family.
 
@@ -92,7 +92,7 @@ updated with the test's `KNOWN_DRIFT`.
 ```toml
 [dependencies]
 zenpicker = "0.1.0"
-zenpredict = "0.2.0"   # the runtime; provides `Model` and the ZNPR v3 parser
+zenpredict = "0.3.0"   # the runtime; provides `Model` and the ZNPR v3/v4 parser
 ```
 
 ```rust,ignore

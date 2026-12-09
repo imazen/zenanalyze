@@ -295,10 +295,12 @@ pub fn run_inspect_cli(argv: &[String]) -> ExitCode {
 /// `argv` is positional arguments (no program name).
 ///
 /// Usage:
-///   zenpredict repack <input.bin> <output.bin> [--dtype f32|f16|i8] \
-///                     [--zerobias <tau>] [--compress] [--optimize] \
-///                     [--analyzer-version <ver>] [--feature-defs-version <u32>] \
-///                     [--config-hash <u64>]
+/// ```text
+/// zenpredict repack <input.bin> <output.bin> [--dtype f32|f16|i8] \
+///                   [--zerobias <tau>] [--compress] [--optimize] \
+///                   [--analyzer-version <ver>] [--feature-defs-version <u32>] \
+///                   [--config-hash <u64>]
+/// ```
 ///
 /// The three `--*-version` / `--config-hash` flags write the zenanalyze-api
 /// reuse-key stamps into the model metadata (override semantics) — the codec

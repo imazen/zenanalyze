@@ -10,7 +10,7 @@ Zero-copy MLP runtime. Parse a packed binary model (ZNPR v3), run scaler + layer
 
 ```toml
 [dependencies]
-zenpredict = "0.2.0"
+zenpredict = "0.3.0"
 ```
 
 ```rust,ignore
@@ -36,7 +36,7 @@ This split exists so codec-runtime binaries don't pay for `serde_json` and the J
 
 ## Crate boundary
 
-- [`zenanalyze`](https://github.com/imazen/zenanalyze) — feature extractor (one pass over a `zenpixels::PixelSlice`, returns the numeric features the model consumes).
+- [`zenanalyze`](https://github.com/imazen/zenanalyze) — feature extractor (one pass over a `zenpixels::PixelView`, `PlanarView`, or `ImageSignalView`, returns the numeric features the model consumes).
 - [`zenpicker`](https://github.com/imazen/zenanalyze/tree/main/zenpicker) — codec-family meta-picker that wraps `zenpredict::Predictor`; picks `{jpeg, webp, jxl, avif, png, gif}` ahead of the per-codec config picker.
 - [`zenpredict-bake`](https://github.com/imazen/zenanalyze/tree/main/zenpredict-bake) — Rust composer + JSON baker + `zenpredict-bake` / `zenpredict-inspect` CLIs.
 - [`zentrain`](https://github.com/imazen/zenanalyze/tree/main/zentrain) — Python training pipeline: pareto sweep, teacher fit, distill, ablation, holdout probes, safety reports, `.bin` bake (via `tools/bake_picker.py` shelling out to `zenpredict-bake`).
@@ -135,6 +135,16 @@ let distance: f32 = predictor.predict(&features)?[0];
 > `None` when no cell is allowed). Same `ScoreTransform` / `ArgminOffsets`
 > semantics either way.
 
+### Product and shaped inputs
+
+For bakes with required input composition, use `predict_from_source` with
+`model.n_source_inputs()` columns. It composes products and shaping, applies
+feature transforms and the scaler, then runs the ordinary network. Such bakes
+use ZNPR v4 so v3-only readers reject them. See [input programs](docs/INPUT_PROGRAM.md)
+for JSON/Rust producer paths, exact attachment to existing bakes and input-domain
+contracts. Softplus is available as a native layer activation; temperature and
+anchoring remain explicit network operations.
+
 ### Input transforms and selection
 
 `predict` and the `Predictor::argmin_*` wrappers apply the embedded scaler,
@@ -167,7 +177,7 @@ Wire layout: [`src/model.rs`](https://github.com/imazen/zenanalyze/blob/main/zen
 
 The lifetime that *does* matter is the other one: **`Predictor<'a>` borrows `&'a Model`, so the `Model` must outlive the `Predictor`.** For a process-wide singleton, park the `Model` in a `static OnceLock<Model>` (it's `Send + Sync`) and give each thread its own `Predictor` over a `&'static Model` — no `Mutex` needed.
 
-Model loading allocates correctly aligned storage fallibly; caller alignment does not affect loading.
+Allocation is fallible: model storage and predictor scratch use bytemuck zeroed allocations, and failures return `PredictError::AllocationFailed`. Input alignment never determines whether loading succeeds.
 
 Three weight dtypes:
 
@@ -175,7 +185,7 @@ Three weight dtypes:
 - **F16** — half the size at ~no accuracy cost. Conversion is built in (no `half` dep) — compact integer bit math, see [`f16_bits_to_f32`](https://github.com/imazen/zenanalyze/blob/main/zenpredict/src/inference.rs).
 - **I8** — `1/4` size with one f32 scale per output neuron. Per-output (column-wise) scaling — each output has its own dynamic range so one big-magnitude column doesn't waste i8 resolution on the small-magnitude ones.
 
-Four activations: `Identity`, `ReLU`, `LeakyReLU(α=0.01)`, and fixed `SmoothHinge` (τ=1/8).
+Activations include `Identity`, `ReLU`, `LeakyReLU(α=0.01)`, fixed `SmoothHinge` (τ=1/8), unit-temperature `Softplus`, `SiLU`, and research max pairs.
 
 ## Metadata
 
@@ -214,11 +224,16 @@ Behind the `advanced` feature (default-off): the closure-scorer hybrids `argmin_
 
 The default surface follows normal 0.x semver. The `advanced` surface is **not yet stabilized** — items behind it may change shape or be removed in a 0.2.x patch, so pin a version if you depend on them. (`advanced` gates extra API; it's a different axis from `zenanalyze`'s `experimental`, which gates unstable feature numerics.)
 
-Both std and no_std use fused dense arithmetic and libm transcendental functions. `Predictor::new(&model)?` reports allocation failure; model storage is owned and aligned independently of the input slice. The `generic-powf` feature is an opt-in alternate Full/HIGHP numeric policy. Producer wire types and input-program construction require the `baking` feature. Metadata entries borrow validated bytes and are returned by value.
+Dense layers use correctly rounded fused multiply-add in both `std` and `no_std + alloc`. Transcendental transforms and activations use libm in both configurations. The opt-in `generic-powf` experiment replaces every power transform with PR144 canonical Full/HIGHP arithmetic; it intentionally has its own numerical fingerprint. Bit reproducibility assumes round-to-nearest and gradual underflow.
+
+`Predictor::new(&model)?` now reports allocation failure. Producer wire structures and input-program construction require the `baking` feature; serving uses `Model::has_input_program()` and `Predictor::predict_from_source()`. Metadata entries are small borrowed views returned by value. See [migration notes](../MIGRATION.md#portable-prediction-and-fallible-allocation).
+
+Lifecycle allocation counts and exploratory timings are recorded in the
+[portable prediction measurements](../benchmarks/zenpredict_portable_2026-11-10.md).
 
 ## Compressed bakes
 
-A bake's payload (everything after the 128-byte header) may be LZ4-block-compressed as a single envelope. There is **no feature flag** — the loader always links the decoder (`lz4_flex`, `safe-decode` only, ~4 KB) and handles compression transparently:
+A bake's payload (everything after the 128-byte header) may be LZ4-block-compressed as a single envelope. There is **no feature flag** — the loader always includes the safe LZ4 block decoder (`lz4_flex` 0.14) and handles compression transparently:
 
 - Header `flags` bit 0 marks a compressed payload; the algorithm nibble selects LZ4 (`lz4_flex::block`). Header byte offset 96 carries `decompressed_payload_len: u32`.
 - At load the parser allocates `128 + decompressed_payload_len` bytes, copies the header verbatim, and decompresses the payload into place. From there it parses exactly as an uncompressed bake — section offsets are written as if uncompressed, so the compression is purely an envelope.

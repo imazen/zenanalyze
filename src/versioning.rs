@@ -3,7 +3,7 @@
 //!
 //! # The model
 //!
-//! Each feature gets a [`feature_version_hash`] derived from a **golden test**:
+//! Each feature gets a [`crate::versioning::feature_version_hash`] derived from a **golden test**:
 //! run the feature over a fixed, ordered synthetic corpus and hash the resulting
 //! value vector, mixed with the crate's **caret-compatibility root** (`0.MINOR`
 //! for a 0.x crate, `MAJOR` for ≥1.0 — the same boundary Cargo uses to decide
@@ -26,7 +26,7 @@
 //! The hash is computed from the **committed golden text** (`versioning_golden.tsv`),
 //! not from a fresh extraction, so it is identical on every platform — x86, ARM,
 //! i686, wasm all read the same bytes. The stability test re-extracts and
-//! compares *values* within [`REL_TOLERANCE`], which absorbs cross-platform float
+//! compares *values* within [`crate::versioning::REL_TOLERANCE`], which absorbs cross-platform float
 //! noise; that tolerance is precisely "platforms close enough to share a
 //! serialized vector."
 //!
@@ -144,7 +144,7 @@ pub fn feature_version_hash(feature: AnalysisFeature) -> Option<u64> {
 }
 
 /// Like [`feature_version_hash`] but keyed by the feature's canonical **name** —
-/// the form serialized in an [`crate::OwnedOffer`] / on disk — so a serialized
+/// the form serialized in a `zenanalyze_api::OwnedOffer` / on disk — so a serialized
 /// name list can be re-stamped without re-resolving each [`AnalysisFeature`].
 #[must_use]
 pub fn feature_version_hash_by_name(name: &str) -> Option<u64> {

@@ -8,6 +8,7 @@ repository = "https://github.com/imazen/zenanalyze"
 description = "Request/offer types that let codecs on different zenanalyze versions share one image-analysis pass. Transport only; no_std."
 keywords = ["image", "features", "codec", "picker", "contract"]
 categories = ["multimedia::images", "no-std"]
+exclude = ["tests/**"]
 
 # IMPORTANT: this crate is the UNIFYING contract. Many zenanalyze versions
 # coexist in one build; THIS crate is the single type every layer agrees on, so

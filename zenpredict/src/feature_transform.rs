@@ -170,8 +170,7 @@ pub enum FeatureTransform {
     /// [`Self::apply_with_params`] path, which assume `f32 → f32`.
     ///
     /// Callers MUST route through [`Self::output_arity`] +
-    /// [`Self::apply_expanding`] (and for whole-vector input, through
-    /// [`apply_feature_pipeline_expanding`]). The scalar `apply` /
+    /// [`Self::apply_expanding`] (or [`crate::Predictor::predict_transformed`]). The scalar `apply` /
     /// `apply_with_params` paths return `x` unchanged for Sinusoidal
     /// — a deliberate no-op that keeps the existing scalar pipeline
     /// safe when a Sinusoidal transform sneaks into a context that
@@ -242,8 +241,7 @@ pub enum FeatureTransform {
     /// Like `Sinusoidal` it cannot be applied through the scalar
     /// [`Self::apply`] / [`Self::apply_with_params`] paths — route
     /// through [`Self::output_arity`] + [`Self::apply_expanding`], or
-    /// (recommended) [`apply_feature_pipeline_expanding`] /
-    /// [`crate::Predictor::predict_transformed`], which auto-route.
+    /// (recommended) [`crate::Predictor::predict_transformed`], which auto-routes.
     ///
     /// Use [`crate::Model::caller_input_width`] — never
     /// [`crate::Model::n_inputs`] — to size the vector you feed a bake
@@ -671,8 +669,9 @@ impl FeatureTransform {
     ///
     /// Use this on the bake-load path to decide whether the simple
     /// scalar [`apply_feature_transforms`] pipeline is safe, or
-    /// whether the model needs the [`apply_feature_pipeline_expanding`]
-    /// path (which sums per-feature arities into the layer width).
+    /// whether the model needs the variable-arity expanding pipeline
+    /// (which sums per-feature arities into the layer width; handled automatically by
+    /// [`crate::Predictor::predict_transformed`]).
     ///
     /// Named `is_expander` for the Sinusoidal-only era; kept for API
     /// stability. Read it as "needs the variable-arity pipeline".
@@ -940,10 +939,9 @@ pub(crate) fn parse_feature_transform_params(
 /// `transforms` is an expander variant (today: only
 /// [`FeatureTransform::Sinusoidal`]), returns
 /// [`PredictError::UnexpectedExpanderInScalarPipeline`] *before*
-/// processing — callers must route through
-/// [`apply_feature_pipeline_expanding`], or use the auto-routing
-/// `Predictor::predict_transformed` entry point that picks the right
-/// pipeline based on the bake's metadata.
+/// processing — callers must route through [`FeatureTransform::apply_expanding`],
+/// or use the auto-routing [`crate::Predictor::predict_transformed`] entry point
+/// that picks the right pipeline based on the bake's metadata.
 #[inline]
 pub fn apply_feature_transforms(
     transforms: &[FeatureTransform],

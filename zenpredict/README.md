@@ -8,7 +8,7 @@ Zero-copy MLP runtime. Parse a packed binary model (ZNPR v3), run scaler + layer
 
 ```toml
 [dependencies]
-zenpredict = "0.2.0"
+zenpredict = "0.3.0"
 ```
 
 ```rust,ignore
@@ -34,7 +34,7 @@ This split exists so codec-runtime binaries don't pay for `serde_json` and the J
 
 ## Crate boundary
 
-- [`zenanalyze`](https://github.com/imazen/zenanalyze) — feature extractor (one pass over a `zenpixels::PixelSlice`, returns the numeric features the model consumes).
+- [`zenanalyze`](https://github.com/imazen/zenanalyze) — feature extractor (one pass over a `zenpixels::PixelView`, `PlanarView`, or `ImageSignalView`, returns the numeric features the model consumes).
 - [`zenpicker`](https://github.com/imazen/zenanalyze/tree/main/zenpicker) — codec-family meta-picker that wraps `zenpredict::Predictor`; picks `{jpeg, webp, jxl, avif, png, gif}` ahead of the per-codec config picker.
 - [`zenpredict-bake`](https://github.com/imazen/zenanalyze/tree/main/zenpredict-bake) — Rust composer + JSON baker + `zenpredict-bake` / `zenpredict-inspect` CLIs.
 - [`zentrain`](https://github.com/imazen/zenanalyze/tree/main/zentrain) — Python training pipeline: pareto sweep, teacher fit, distill, ablation, holdout probes, safety reports, `.bin` bake (via `tools/bake_picker.py` shelling out to `zenpredict-bake`).

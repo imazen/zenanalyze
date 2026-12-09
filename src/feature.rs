@@ -146,10 +146,9 @@ macro_rules! features_table {
             }
 
             /// Stable, machine-readable name (snake_case). Matches
-            /// the field names in the internal [`RawAnalysis`] so
-            /// JSON sidecars and downstream Python fitters keep
-            /// working. Generated from the field-name token via
-            /// `stringify!`.
+            /// the internal field names so JSON sidecars and downstream
+            /// Python fitters keep working. Generated from the field-name
+            /// token via `stringify!`.
             #[allow(unused_doc_comments, deprecated)]
             pub const fn name(self) -> &'static str {
                 match self {
@@ -759,7 +758,7 @@ features_table! {
     /// codec selectors use to decide whether to encode without chroma
     /// planes (YUV400 JPEG / monochrome JXL / single-plane WebP).
     ///
-    /// Computed by [`crate::grayscale`] as a row-by-row OR-reduction
+    /// Computed as a row-by-row OR-reduction
     /// of `(r ^ g) | (g ^ b)` with **early exit** on the first
     /// non-gray row. Typical photo: bails on row 1, ~6 µs at 4 MP.
     /// Truly grayscale 4 MP image: walks every row, ~3-5 ms. Mean
@@ -839,7 +838,7 @@ features_table! {
     /// variant is eventually retired in a future cull pass.
     @decl[deprecated(
         since = "0.1.0",
-        note = "use AspectMinOverMax — same signal, bounded [0,1]; \
+        note = "use AspectMinOverMax — same signal, bounded `[0, 1]`; \
                 see benchmarks/feature_groups_cross_codec_2026-05-02.md"
     )]
     LogAspectAbs = 62 : f32 => log_aspect_abs,
@@ -2245,7 +2244,7 @@ impl ImageGeometry {
 /// Query individual features with [`Self::get`], passing the
 /// [`AnalysisFeature`] you want. Returns `None` if:
 /// - The feature wasn't in the requested set, or
-/// - The feature is retired ([`AnalysisFeature::is_active`] = false), or
+/// - The feature is retired, or
 /// - The pass that produces it failed (e.g. image too small).
 ///
 /// Storage is opaque — internally a sparse `Vec<(AnalysisFeature,
@@ -2425,7 +2424,7 @@ impl AnalysisResults {
     /// Reconstructs values as [`FeatureValue::F32`] (the `to_f32` view; a
     /// later typed [`Self::get`] on an integral feature returns `F32`, not the
     /// original variant). [`Self::geometry`] reads as `0×0` and
-    /// [`Self::source_descriptor`] as `RGB8_SRGB` — the packed form carries
+    /// [`Self::source_format`] as `RGB8_SRGB` — the packed form carries
     /// neither; treat a `from_packed` result as a feature table, not an image
     /// descriptor.
     ///

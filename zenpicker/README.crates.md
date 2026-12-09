@@ -56,8 +56,9 @@ Both mask to **any subset of available formats** — one, several, or none — s
 **The shipped routers cannot score any live image from current zenanalyze, so `default_route`
 takes the `family_rule` heuristic for every image, and says so.**
 
-**Why.** All three routers pin 101 qualified feature identities. Three of those no longer match
-what zenanalyze produces:
+**Why.** All three routers pin 101 qualified feature identities. With the `zenpixels` 0.6
+HDR/linear-light golden re-bless (58 pixel-derived features shifted `@<hash>`), the routers
+remain disabled pending retrain (previously 3 columns had drifted):
 
 | feature | the routers pin | current zenanalyze | changed |
 |---|---|---|---|
@@ -93,7 +94,7 @@ updated with the test's `KNOWN_DRIFT`.
 ```toml
 [dependencies]
 zenpicker = "0.1.0"
-zenpredict = "0.2.0"   # the runtime; provides `Model` and the ZNPR v3 parser
+zenpredict = "0.3.0"   # the runtime; provides `Model` and the ZNPR v3/v4 parser
 ```
 
 ```rust,ignore

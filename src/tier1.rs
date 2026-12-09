@@ -26,95 +26,24 @@ use crate::simd_math::{TierMulAdd, fixed_reduce8, rsqrt_stable, rsqrt_stable_sca
 //
 // The hot loops below process 8 packed-RGB24 pixels per chunk and want
 // the result as 3 × `[f32; 8]` so the magetypes-generic `f32x8::load`
-// can pick them up. The naive `for i in 0..8 { arr[i] = c[i*3] as f32 }`
-// scatter compiles to a 21-`vpinsrb` chain on AVX2 (~5× slower than the
-// optimal `vpshufb` pattern; see closed PR #17 in zenanalyze and the
-// `garb::deinterleave` benches that ship the optimal kernel).
-//
-// We hide the per-tier choice behind a sealed trait so each magetypes
-// monomorphization picks its own impl at compile time:
-// - `X64V3Token` / `X64V4Token` route to garb's hand-tuned AVX2 kernel
-//   (V4 hardware downcasts to V3 since AVX2 is a strict subset).
-// - Other tokens (`NeonToken`, `Wasm128Token`, `ScalarToken`) call the
-//   scalar fallback in garb, which inlines into the caller's
-//   target_feature region and lets LLVM autovectorize. The inline
-//   keeps zenanalyze unsafe-free (`unsafe_code = "forbid"`); the
-//   raw intrinsics live behind garb's safe wrappers.
-// `garb::deinterleave` is deprecated in 0.2.x ahead of 0.3.0; keep the tuned
-// 8-pixel vpshufb path until migrating to zenpixels-convert.
-#[allow(deprecated)]
+// can pick them up. `magetypes`'s `f32x8::load_rgb_u8_t` dispatches
+// per-token (AVX2 `vpshufb`, NEON `vld3_u8`, WASM128, scalar) with zero
+// `unsafe` in this crate.
 mod deinterleave_dispatch {
-    // Only the x86_64 impls below use `#[arcane]`; on other arches the
-    // import is dead and trips `unused_imports` under `-D warnings`.
-    #[cfg(target_arch = "x86_64")]
-    use archmage::arcane;
+    use magetypes::simd::backends::F32x8Backend;
+    use magetypes::simd::generic::f32x8;
 
-    /// Sealed trait — implemented for every token magetypes might hand
-    /// us in the v4/v3/neon/wasm128/scalar tier list. Sealed because
-    /// callers shouldn't extend it; if a new tier is added, add the impl
-    /// here at the same time as the `#[magetypes(...)]` axis.
+    /// Sealed trait — implemented for every token magetypes hands us in
+    /// the v4/v3/neon/wasm128/scalar tier list.
     pub trait DeinterleaveRgb24Chunk8: Copy {
         fn rgb24_chunk8(self, chunk: &[u8; 24]) -> ([f32; 8], [f32; 8], [f32; 8]);
     }
 
-    // `#[arcane]` generates a safe outer wrapper with `#[target_feature]`
-    // applied to the body, so callers don't need to be in a matching
-    // target_feature region themselves. Inlining keeps the call free of
-    // dispatch cost when the magetypes-generated caller happens to share
-    // the same features (which is the common case here — the magetypes
-    // v3 monomorphization already runs under AVX2 attrs).
-    #[cfg(target_arch = "x86_64")]
-    #[arcane]
-    fn rgb24_chunk8_via_garb_v3(
-        _token: archmage::X64V3Token,
-        chunk: &[u8; 24],
-    ) -> ([f32; 8], [f32; 8], [f32; 8]) {
-        garb::deinterleave::rgb24_chunk8_to_planes_tokenless_v3(chunk)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    impl DeinterleaveRgb24Chunk8 for archmage::X64V3Token {
+    impl<T: F32x8Backend + Copy> DeinterleaveRgb24Chunk8 for T {
         #[inline(always)]
         fn rgb24_chunk8(self, chunk: &[u8; 24]) -> ([f32; 8], [f32; 8], [f32; 8]) {
-            rgb24_chunk8_via_garb_v3(self, chunk)
-        }
-    }
-
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
-    impl DeinterleaveRgb24Chunk8 for archmage::X64V4Token {
-        #[inline(always)]
-        fn rgb24_chunk8(self, chunk: &[u8; 24]) -> ([f32; 8], [f32; 8], [f32; 8]) {
-            // AVX-512 hardware runs AVX2 instructions; downcast and reuse the
-            // V3 kernel. A bespoke AVX-512 path could pack two 8-pixel chunks
-            // into one f32x16, but the surrounding magetypes loop is f32x8 —
-            // wider would need a structural change.
-            rgb24_chunk8_via_garb_v3(self.v3(), chunk)
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    impl DeinterleaveRgb24Chunk8 for archmage::NeonToken {
-        #[inline(always)]
-        fn rgb24_chunk8(self, chunk: &[u8; 24]) -> ([f32; 8], [f32; 8], [f32; 8]) {
-            // No 8-pixel NEON kernel in garb yet (vld3_u8 has no safe
-            // wrapper; the q-suffix variant is 16-pixel). Scalar fallback
-            // inlines and gets autovec'd in the NEON region.
-            garb::deinterleave::rgb24_chunk8_to_planes_scalar(chunk)
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    impl DeinterleaveRgb24Chunk8 for archmage::Wasm128Token {
-        #[inline(always)]
-        fn rgb24_chunk8(self, chunk: &[u8; 24]) -> ([f32; 8], [f32; 8], [f32; 8]) {
-            garb::deinterleave::rgb24_chunk8_to_planes_scalar(chunk)
-        }
-    }
-
-    impl DeinterleaveRgb24Chunk8 for archmage::ScalarToken {
-        #[inline(always)]
-        fn rgb24_chunk8(self, chunk: &[u8; 24]) -> ([f32; 8], [f32; 8], [f32; 8]) {
-            garb::deinterleave::rgb24_chunk8_to_planes_scalar(chunk)
+            let (r, g, b) = f32x8::load_rgb_u8_t(self, chunk);
+            (r.to_array(), g.to_array(), b.to_array())
         }
     }
 }

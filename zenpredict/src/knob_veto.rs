@@ -140,7 +140,7 @@ pub struct KnobVeto<'a> {
     pub cells: &'a [u8],
 }
 
-/// Parse the packed knob-veto wire blob (see the [module docs](self) for
+/// Parse the packed knob-veto wire blob (see `zenpredict`'s wire-format docs for
 /// the byte layout) into a list of [`KnobVeto`] borrowing `bytes`.
 ///
 /// An empty input yields an empty list (the "no vetoes" case). Returns
@@ -202,11 +202,9 @@ pub fn knob_vetoes_from_metadata<'a>(
 /// out-of-range cell ids are skipped (panic-free).
 ///
 /// A NaN feature is treated as `0.0` before the comparison, matching the
-/// trainer's `np.nan_to_num(..., nan=0.0)` gate evaluation (see the
-/// [module docs](self)). This helper only ever **denies** cells; the
-/// never-strand fallback (revert if all cells become denied) is the
-/// codec's to compose around the subsequent argmin — see the module docs
-/// for the recommended shape.
+/// trainer's `np.nan_to_num(..., nan=0.0)` gate evaluation. This helper only
+/// ever **denies** cells; the never-strand fallback (revert if all cells become
+/// denied) is the codec's to compose around the subsequent argmin.
 ///
 /// [`AllowedMask`]: crate::AllowedMask
 ///

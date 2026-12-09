@@ -50,7 +50,7 @@ impl DamageShape {
 }
 
 /// Nonnegative reference gate, linearly interpolated at 0, 0.5 and 1.
-/// Endpoints clamp outside [0,1]. Nonnegativity does not imply monotonicity.
+/// Endpoints clamp outside `[0, 1]`. Nonnegativity does not imply monotonicity.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReferenceGate([f32; 3]);
 impl ReferenceGate {

@@ -1,4 +1,4 @@
-# zenpredict-bake ![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenanalyze/ci.yml?style=flat-square&label=CI) ![crates.io](https://img.shields.io/crates/v/zenpredict-bake?style=flat-square) [![lib.rs](https://img.shields.io/crates/v/zenpredict-bake?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenpredict-bake) ![docs.rs](https://img.shields.io/docsrs/zenpredict-bake?style=flat-square) ![License](https://img.shields.io/crates/l/zenpredict-bake?style=flat-square)
+# zenpredict-bake [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenanalyze/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imazen/zenanalyze/actions/workflows/ci.yml) [![MSRV](https://img.shields.io/badge/MSRV-1.93-52525b?style=flat-square)](https://github.com/imazen/zenanalyze/blob/main/zenpredict-bake/Cargo.toml) [![license](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](#license)
 
 Bake-side composer for the [zenpredict](../zenpredict/) ZNPR v3 binary format. Compose a `Vec<u8>` that round-trips through [`zenpredict::Model::from_bytes`](https://docs.rs/zenpredict/) — used by zentrain's Python pipeline (via the `zenpredict-bake` CLI binary) and by anyone writing Rust integration tests against a freshly-baked model.
 
@@ -8,7 +8,7 @@ Bake-side composer for the [zenpredict](../zenpredict/) ZNPR v3 binary format. C
 
 The bake side pulls in `serde` + `serde_json` + a hand-rolled JSON visitor. Together those are ~30–40 % of zenpredict's monomorphization budget at 0.1.x — a cost every codec consumer paid for code zero of them called.
 
-`zenpredict-bake = "0.1"` ships the composer + JSON baker + CLI binaries. `zenpredict = "0.2"` is the lean runtime. Codec runtimes (`include_bytes!` + parse + predict) depend only on `zenpredict`; trainers and tooling depend on `zenpredict-bake`. Build times for downstream codecs drop measurably.
+`zenpredict-bake = "0.1"` ships the composer + JSON baker + CLI binaries. `zenpredict = "0.3"` is the lean runtime. Codec runtimes (`include_bytes!` + parse + predict) depend only on `zenpredict`; trainers and tooling depend on `zenpredict-bake`. Build times for downstream codecs drop measurably.
 
 ## Binaries
 
@@ -116,4 +116,4 @@ Python wrappers (`zenanalyze/tools/bake_picker.py`, `zensim/scripts/v_next/bake_
 
 ## License
 
-MIT OR Apache-2.0, at your option. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+MIT OR Apache-2.0, at your option. See [LICENSE-MIT](https://github.com/imazen/zenanalyze/blob/main/zenpredict-bake/LICENSE-MIT) and [LICENSE-APACHE](https://github.com/imazen/zenanalyze/blob/main/zenpredict-bake/LICENSE-APACHE).

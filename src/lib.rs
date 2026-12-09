@@ -27,11 +27,15 @@
 //!
 //! # Entry points
 //!
-//! - [`analyze_features`] — preferred. Takes any [`PixelSlice`] and
-//!   an [`feature::AnalysisQuery`]. Native zero-copy on RGB8/RGB8_SRGB
-//!   inputs; one-row scratch + `RowConverter` on anything else (every
-//!   `zenpixels` descriptor: RGBA/BGRA u8/u16, GRAY u8/u16, RGB/RGBA
-//!   f32 linear, PQ/HLG/Bt709, BT.709/DisplayP3/BT.2020/AdobeRGB).
+//! - [`analyze_features`] — preferred for packed pixels. Takes any
+//!   [`PixelView`] and an [`feature::AnalysisQuery`]. Native zero-copy on
+//!   full-range RGB8 inputs; SIMD fast paths on RGBA/BGRA/BGR/Gray8; one-row
+//!   scratch + `RowPlan` on anything else (every `zenpixels` format: RGBA/BGRA
+//!   u8/u16, GRAY u8/u16, RGB/RGBA f32 linear, PQ/HLG/Bt709,
+//!   BT.709/DisplayP3/BT.2020/AdobeRGB/CustomPrimaries).
+//! - [`analyze_planar`] / [`analyze_signal`] — direct banded streaming over
+//!   [`PlanarView`] (YCbCr 4:2:0/4:2:2/4:4:4, NV12/P010, planar RGB, Y400) or
+//!   any [`ImageSignalView`].
 //! - [`analyze_features_rgb8`] — convenience for packed RGB8 buffers.
 //! - [`feature_vector`] / [`feature_vector_all`] and
 //!   [`feature_vector_packed8`] / [`feature_vector_packed8_all`] — low-coupling
@@ -249,18 +253,18 @@ use row_stream::RowStream;
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum AnalyzeError {
-    /// `zenpixels_convert::RowConverter` couldn't build a converter
-    /// for the source descriptor (e.g. CMYK without a CMS plugin
+    /// `zenpixels_convert::RowPlan` couldn't build a converter
+    /// for the source format (e.g. CMYK without a CMS plugin
     /// loaded, or an unsupported alpha mode). The analyzer accepts
-    /// every layout `RowConverter` can ingest, so this variant is
-    /// reserved for genuinely-unsupported descriptors.
+    /// every layout `RowPlan` can ingest, so this variant is
+    /// reserved for genuinely-unsupported formats.
     Convert(String),
-    /// Caller-supplied raw bytes don't form a valid `PixelSlice` for
-    /// the declared dimensions / descriptor (e.g. the buffer is
+    /// Caller-supplied raw bytes don't form a valid [`PixelView`] for
+    /// the declared dimensions / format (e.g. the buffer is
     /// too short, the stride is below the per-row byte minimum, or
-    /// alignment doesn't match the channel type). Used by the
+    /// alignment doesn't match the channel type). Used by
     /// `try_analyze_features_rgb8` and any future `try_*` entry that
-    /// doesn't accept a pre-validated [`PixelSlice`]. Production
+    /// doesn't accept a pre-validated [`PixelView`]. Production
     /// callers can pattern-match on this variant to distinguish
     /// "user input was malformed" from "system ran out of resources"
     /// without parsing the message.
@@ -309,107 +313,6 @@ impl fmt::Display for AnalyzeError {
 
 impl core::error::Error for AnalyzeError {}
 
-/// Run the analyzer over any [`PixelSlice`] for the requested feature
-/// set. Returns an opaque [`feature::AnalysisResults`] holding only
-/// the features the query asked for.
-///
-/// `query` is built from a [`feature::FeatureSet`] composed via
-/// `const fn` set math:
-///
-/// ```ignore
-/// use zenanalyze::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
-/// const MY_FEATURES: FeatureSet = FeatureSet::new()
-///     .with(AnalysisFeature::Variance)
-///     .with(AnalysisFeature::EdgeDensity);
-/// let results = zenanalyze::analyze_features(slice, &AnalysisQuery::new(MY_FEATURES))?;
-/// let var = results.get_f32(AnalysisFeature::Variance);
-/// ```
-///
-/// Sampling budgets (Tier 1/2 stripe sampling, Tier 3 block cap) are
-/// crate invariants — see [`feature::AnalysisQuery`] for the rationale
-/// and the `#[doc(hidden)]` `__internal_with_overrides` backdoor for
-/// tests / oracle re-extraction.
-///
-/// # Dispatch
-///
-/// Inspects the requested [`feature::FeatureSet`] and computes four
-/// `const bool` axes (`PAL`/`T2`/`T3`/`ALPHA`). Sixteen
-/// monomorphized [`analyze_specialized`] instantiations cover every
-/// combination; inside each, unrequested tiers become straight-line
-/// const-eval'd dead code. A caller asking for only `Variance` runs
-/// Tier 1 and nothing else.
-///
-/// # Layered defense against garbage outputs
-///
-/// 1. Dispatch axes are unioned with derived-feature dependency
-///    closures ([`feature::T3_NEEDED_BY`], [`feature::PAL_NEEDED_BY`])
-///    so e.g. asking for `ScreenContentLikelihood` correctly gates
-///    the palette pass on (it reads `distinct_color_bins`).
-/// 2. [`tier3::compute_derived_likelihoods`] is itself const-bool
-///    gated — even if the dispatch axes drift, a likelihood whose
-///    deps weren't computed is left at default and never written.
-/// 3. [`feature::AnalysisResults::get`] only returns values that
-///    were both requested and written. Unrequested or unwritten
-///    features come back as `None`. **Caller never sees garbage.**
-///
-/// # Wide gamut, HDR, and bit-depth policy
-///
-/// **The analyzer accepts every layout `zenpixels_convert::RowConverter`
-/// can ingest.** Specifically:
-///
-/// - **24-bpp packed RGB** (RGB8 / RGB8_SRGB / RGB8 with Display P3 /
-///   Rec.2020 / AdobeRGB primaries / non-sRGB transfer) — passes through
-///   the zero-copy [`row_stream::RowStream`] `Native` path, byte-for-byte.
-///   The analyzer's BT.601 luma weights produce slightly-different
-///   numbers for non-sRGB primaries, and that's the principled outcome
-///   — wide-gamut content has more saturated colour, so chroma /
-///   colourfulness signals legitimately read higher.
-/// - **RGBA8 / BGRA8 / Rgbx8 / Bgrx8** — alpha is analysed by the
-///   separate alpha pass that reads the source descriptor directly.
-///   The RGB tiers see a row-converted RGB8 view; for opaque pixels
-///   that's identity, for translucent pixels it depends on the
-///   converter's straight-alpha policy.
-/// - **RGB16 / RGBA16** — converted to RGB8 by taking the high byte of
-///   each channel. Crucially: an 8-bit image promoted to 16 bits via
-///   the standard `u8 * 257` (or `u8 << 8`) doubling produces the same
-///   high byte back, so analyzer features on a u8-promoted u16 source
-///   are *bit-identical* to the original u8 (locked by tests). Genuine
-///   16-bit content's extra precision feeds derived signals where
-///   it's algorithmically meaningful (palette bins are 5-bit-per-
-///   channel; sub-LSB drift in the bottom 8 bits doesn't change
-///   uniformity / variance categorically).
-/// - **f32 RGB / RGBA (linear or HDR)** — converted to display-space
-///   RGB8 via the descriptor's transfer function. For SDR f32 content
-///   normalized to `[0, 1]`, the round-trip from a u8 promotion is
-///   bit-identical. For PQ / HLG / linear-light HDR, the analyzer
-///   measures the SDR rendition — that's the principled choice for
-///   features whose threshold contract is calibrated on display-space
-///   bytes; HDR-aware analysis (peak luminance, HDR pixel fraction,
-///   wide-gamut peak) lives in the future `tier_depth` work
-///   (issue #120) and is computed directly on the source samples.
-/// - **Gray8 / Gray16 / GrayF32 / GrayA{8,16,F32}** — converted to RGB8
-///   by replicating the luma channel. Chroma signals are then trivially
-///   zero, which is correct.
-///
-/// The point: per-image codec decisions don't usually break on a few
-/// LSBs of luma drift. They break on the analyzer refusing to run.
-/// The previous "opt-in via `analyze_features_lossy_convert`" gate was
-/// over-defensive — every supported wide-gamut / HDR / 16-bit source
-/// either round-trips through conversion as identity (u8-promoted) or
-/// produces a rendering that is the legitimate signal for SDR-
-/// calibrated features. We accept everything, document the cases
-/// where the rendering differs from a byte-for-byte input, and give
-/// codecs a stable feature surface.
-///
-/// # Errors
-///
-/// - [`AnalyzeError::Convert`] if `RowConverter` doesn't support the
-///   source descriptor (e.g. CMYK without a CMS plugin loaded). The
-///   set of accepted descriptors is `zenpixels-convert`'s problem,
-///   not the analyzer's.
-/// - [`AnalyzeError::Internal`] for unexpected failures (e.g. a
-///   malformed `PixelSlice` whose row stride doesn't match its
-///   declared format).
 struct DispatchPlan {
     features: feature::FeatureSet,
     pal: bool,
@@ -510,6 +413,64 @@ impl DispatchPlan {
     }
 }
 
+/// Run the analyzer over any [`PixelView`] for the requested feature
+/// set. Returns an opaque [`feature::AnalysisResults`] holding only
+/// the features the query asked for.
+///
+/// `query` is built from a [`feature::FeatureSet`] composed via
+/// `const fn` set math:
+///
+/// ```ignore
+/// use zenanalyze::feature::{AnalysisFeature, AnalysisQuery, FeatureSet};
+/// const MY_FEATURES: FeatureSet = FeatureSet::new()
+///     .with(AnalysisFeature::Variance)
+///     .with(AnalysisFeature::EdgeDensity);
+/// let results = zenanalyze::analyze_features(view, &AnalysisQuery::new(MY_FEATURES))?;
+/// let var = results.get_f32(AnalysisFeature::Variance);
+/// ```
+///
+/// Sampling budgets (Tier 1/2 stripe sampling, Tier 3 block cap) are
+/// crate invariants — see [`feature::AnalysisQuery`] for the rationale.
+///
+/// # Dispatch
+///
+/// Inspects the requested [`feature::FeatureSet`] and computes four
+/// `const bool` axes (`PAL`/`T2`/`T3`/`ALPHA`). Sixteen monomorphized
+/// instantiations cover every combination; inside each, unrequested tiers
+/// become straight-line const-eval'd dead code. A caller asking for only
+/// `Variance` runs Tier 1 and nothing else.
+///
+/// # Layered defense against garbage outputs
+///
+/// 1. Dispatch axes are unioned with derived-feature dependency
+///    closures so derived features always pull in their prerequisites.
+/// 2. [`feature::AnalysisResults::get`] only returns values that
+///    were both requested and written. Unrequested or unwritten
+///    features come back as `None`. **Caller never sees garbage.**
+///
+/// # Wide gamut, HDR, and bit-depth policy
+///
+/// **The analyzer accepts every layout `zenpixels_convert::RowPlan`
+/// can ingest.** Specifically:
+///
+/// - **24-bpp packed full-range RGB** (RGB8 / RGB8_SRGB / Display P3 /
+///   Rec.2020 / AdobeRGB / CustomPrimaries) — passes through the
+///   zero-copy `Native` path, byte-for-byte with zero scratch allocation.
+/// - **RGBA8 / RGBX8 / BGRA8 / BGRX8 / BGR8 / Gray8 / GrayA8** — full-range
+///   non-HDR inputs use zero-`RowPlan` SIMD fast paths (`garb` / `#[autoversion]`).
+///   Straight alpha is analysed by the separate source-direct alpha pass.
+/// - **RGB16 / RGBA16 / packed 10- and 12-bit (`BitPacking::{Lsb, Msb, Shifted}`) /
+///   `SignalRange::Narrow`** — decoded via `RowPlan` (and source-direct bit-packing
+///   decoders in the alpha/depth tiers).
+/// - **f32 / f16 RGB / RGBA (linear or HDR)** — converted to display-space
+///   RGB8 (or linear-light when requested) via the format's transfer function;
+///   HDR-aware analysis (`hdr` feature) reads source samples directly.
+///
+/// # Errors
+///
+/// - [`AnalyzeError::Convert`] if `RowPlan` doesn't support the
+///   source format (e.g. CMYK without a CMS plugin loaded).
+/// - [`AnalyzeError::Internal`] for unexpected internal failures.
 pub fn analyze_features(
     view: PixelView<'_>,
     query: &feature::AnalysisQuery,
@@ -1392,24 +1353,6 @@ pub fn resolve_feature_ids<S: AsRef<str>>(names: &[S]) -> Option<Vec<u16>> {
         .collect()
 }
 
-/// Extract a **model-aligned** feature vector from any [`PixelSlice`] into `out`.
-/// `out[i]` receives the feature whose stable id is `ids[i]` (`f32::NAN` for an
-/// id unknown in this build or undefined for the image). Only the analyzer
-/// passes the requested ids need are run.
-///
-/// Works on **any bit depth / format the slice carries** — u8 / u16 / f32,
-/// RGB / RGBA / BGRA / gray, sRGB / linear / PQ / HLG, SDR or HDR. HDR / wide-
-/// gamut / bit-depth features (ids 32–39, 46, 47) are computed from the source
-/// samples and require the `hdr` cargo feature; without it those ids read back
-/// `NaN`. Returns `false` (leaving `out` untouched) when `out.len() < ids.len()`
-/// or the analyzer's row conversion fails.
-///
-/// This is the preferred entry point for codec crates that already traffic in
-/// `zenpixels` image descriptors. It keeps the codec's picker boundary to
-/// `&[u16]` + `&mut [f32]`: callers do not need to import, re-export, or expose
-/// zenanalyze's typed feature/query/result API.
-///
-/// Feed `out[..ids.len()]` straight to `zenpredict::Predictor::predict`.
 fn build_query_for_ids(ids: &[u16]) -> feature::AnalysisQuery {
     let mut fs = feature::FeatureSet::new();
     for &id in ids {
@@ -1434,6 +1377,24 @@ fn write_results_all(results: &feature::AnalysisResults, out: &mut [f32]) {
     }
 }
 
+/// Extract a **model-aligned** feature vector from any [`PixelView`] into `out`.
+/// `out[i]` receives the feature whose stable id is `ids[i]` (`f32::NAN` for an
+/// id unknown in this build or undefined for the image). Only the analyzer
+/// passes the requested ids need are run.
+///
+/// Works on **any bit depth / format the view carries** — u8 / u16 / f16 / f32,
+/// RGB / RGBA / BGRA / BGR / gray, sRGB / linear / PQ / HLG, SDR or HDR. HDR /
+/// wide-gamut / bit-depth features (ids 32–39, 46, 47, 212–217) are computed
+/// from the source samples and require the `hdr` cargo feature; without it those
+/// ids read back `NaN`. Returns `false` (leaving `out` untouched) when
+/// `out.len() < ids.len()` or the analyzer's row conversion fails.
+///
+/// This is the preferred entry point for codec crates that already traffic in
+/// `zenpixels` pixel views. It keeps the codec's picker boundary to
+/// `&[u16]` + `&mut [f32]`: callers do not need to import, re-export, or expose
+/// zenanalyze's typed feature/query/result API.
+///
+/// Feed `out[..ids.len()]` straight to `zenpredict::Predictor::predict`.
 pub fn feature_vector(view: PixelView<'_>, ids: &[u16], out: &mut [f32]) -> bool {
     if out.len() < ids.len() {
         return false;
@@ -1537,13 +1498,13 @@ fn packed8_slice(
 
 /// Raw-bytes convenience for [`feature_vector`] on packed 8-bit pixels.
 ///
-/// This is the std-only-buffer shape for callers that do not want `PixelSlice`
-/// in their own picker plumbing. It builds a `PixelSlice` internally:
+/// This is the std-only-buffer shape for callers that do not want [`PixelView`]
+/// in their own picker plumbing. It builds a [`PixelView`] internally:
 /// `channels` 1 (gray) / 3 (RGB) / 4 (RGBA),
 /// `row_stride` bytes per row (`0` ⇒ packed). Returns `false` on an unsupported
 /// channel count, a misaligned/too-small buffer, or `out.len() < ids.len()`.
 /// **8-bit only** — for higher bit depth (u16 / f32) or other formats, build a
-/// [`PixelSlice`] and use [`feature_vector`].
+/// [`PixelView`] and use [`feature_vector`].
 pub fn feature_vector_packed8(
     bytes: &[u8],
     width: u32,
@@ -1562,7 +1523,7 @@ pub fn feature_vector_packed8(
 /// Raw-bytes convenience for [`feature_vector_all`] on packed 8-bit pixels.
 ///
 /// Same `channels` / `row_stride` contract as [`feature_vector_packed8`];
-/// **8-bit only** (use [`feature_vector`] with a [`PixelSlice`] for higher bit
+/// **8-bit only** (use [`feature_vector`] with a [`PixelView`] for higher bit
 /// depth).
 pub fn feature_vector_packed8_all(
     bytes: &[u8],

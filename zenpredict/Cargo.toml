@@ -1,6 +1,6 @@
 [package]
 name = "zenpredict"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/imazen/zenanalyze"
@@ -13,9 +13,11 @@ readme = "README.crates.md"
 exclude = [
   # Dev/CI tooling
   "deny.toml",
-  # Internal dev notes (wire format spec WIRE_FORMAT_V3_1.md and docs/ZNPR_V3.md are kept)
-  "docs/v0_2_review_2026-05-13.md",
-  # Fuzz crate — not useful to crates.io consumers
+  # Docs, examples, tests, and fuzz crate — not needed to build the library
+  "WIRE_FORMAT_V3_1.md",
+  "docs/**",
+  "examples/**",
+  "tests/**",
   "fuzz/**",
 ]
 

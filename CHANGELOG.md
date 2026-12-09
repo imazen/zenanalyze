@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### zenanalyze 0.2.0 (`zenpixels 0.6` & release readiness)
+
+- **Migrated to `zenpixels 0.6.0` + `zenpixels-convert 0.6.1` (`PixelView`, `PlanarView`, `ImageSignalView`)** (`#102`, `1d67dd1`):
+  - Packed analysis entry points (`analyze_features`, `feature_vector`, `feature_vector_all`, `versioning::descriptor_hash`, `versioning::descriptor_hash_of`) now take `PixelView` / `PixelFormat`; `AnalysisResults::source_descriptor()` is replaced by `source_format(&self) -> &PixelFormat` and `source_planar_layout(&self) -> Option<&PlanarLayout>`.
+  - Added first-class `PlanarView` and `ImageSignalView` entry points (`analyze_planar`, `analyze_signal`, `feature_vector_planar`, `feature_vector_planar_all`, `feature_vector_signal`, `feature_vector_signal_all`, `versioning::planar_descriptor_hash`, `versioning::signal_descriptor_hash`) and `api` producer helpers (`extract_offer_{view,planar,signal}`, `offer_for_request_{view,planar,signal}`).
+  - Implemented banded `PlanarView` streaming via `reconstruct_planar_rows_into` (0-bit parity vs full-frame reconstruction, ~240 KB scratch at 4K), zero-alloc native RGB8 `RowStream`, zero-`RowPlan` SIMD fast paths for full-range 8-bit RGBA/BGRA/BGR/Gray/GrayA, `Accelerators::ALL`, and O(1) `SampleClaims::{all_opaque, all_grayscale}` short-circuits.
+  - Added accurate `BitPacking::{Full, Lsb, Msb, Shifted}` and `SignalRange::Narrow` handling in `alpha.rs` and `tier_depth.rs`, extended `Primaries` + `CustomPrimaries` support in `luma.rs` and `tier_depth.rs`, non-panicking `descriptor_hash` (1,400/1,400 legacy 0.2.14 FNV-1a parity), and byte-exact 0.2.14 HDR/linear compatibility oracle parity (91.6 MB HDR + 1.28 GB linear, 0 differing bytes).
+  - Aligned all published crates.io dependencies (`zenpixels 0.6.0`, `zenpixels-convert 0.6.1`, `garb 0.3.0`, `linear-srgb 0.7.1`, `zenresize 0.4.0` dev-dep), removed `[patch.crates-io]` git pins, and switched Tier 1 RGB24 chunk-8 deinterleave from removed `garb::deinterleave` to `magetypes`'s `f32x8::load_rgb_u8_t` (zero duplicate normal deps across all 5 publishable crates).
+  - Re-blessed `src/versioning_golden.tsv` and `benchmarks/feature_qualified_names.tsv` for the 0.6 / `linear-srgb 0.7` baseline (0.0000% drift across native x86_64 and forced scalar), fixed detached rustdoc comments on `analyze_features` / `feature_vector`, and tightened `.crate` packaging exclusions.
+
 ### Workspace
 
 - Upgrade `archmage` and `magetypes` to `0.9.33` and `magemath` to `0.1.1`.

@@ -10,6 +10,12 @@ categories = ["multimedia::images", "no-std"]
 authors = ["Lilith River <lilith@imazen.io>"]
 rust-version = "1.93"
 readme = "README.crates.md"
+exclude = [
+  # Tests, examples, and benchmark notes (keep benchmarks/*.bin shipped models)
+  "tests/**",
+  "examples/**",
+  "benchmarks/*.md",
+]
 
 [lib]
 name = "zenpicker"
@@ -27,10 +33,10 @@ std = ["zenpredict/std"]
 api = ["dep:zenanalyze-api"]
 
 [dependencies]
-zenpredict = { version = "0.2.0", path = "../zenpredict", default-features = false }
+zenpredict = { version = "0.3.0", path = "../zenpredict", default-features = false }
 # The frozen, version-unifying feature contract. Optional (gated by `api`), 1.0
 # and zero-dep so it unifies across a multi-version build.
-zenanalyze-api = { version = "0.1.0", path = "../zenanalyze-api", optional = true }
+zenanalyze-api = { version = "0.1.1", path = "../zenanalyze-api", optional = true }
 # `no_std` exp for the lossy-router round-robin sigmoid (`route::pairwise_round_robin`).
 # `core` has no `f32::exp`; `std` builds call `f32::exp` directly (the `cfg(feature = "std")`
 # arm in `route::sigmoid`), `no_std + alloc` builds call `libm::expf`. The same crate (and

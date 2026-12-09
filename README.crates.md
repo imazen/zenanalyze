@@ -12,19 +12,19 @@
 </a>
 
 Streaming image content analyzer for adaptive codec pipelines. One pass over a
-`zenpixels::PixelSlice` extracts the numeric features that decision trees,
-selectors, and per-image encoder configurators consume — variance, edge density,
-chroma sharpness, palette population, DCT energy, alpha statistics, AQ-map and
-noise-floor estimates, and (behind the opt-in `hdr` cargo feature) source-direct
-HDR / wide-gamut / bit-depth signals that codecs use to **detect when a
-descriptor over-promises and the actual pixel content is encodable in something
-smaller**.
+`zenpixels::PixelView`, `PlanarView`, or `ImageSignalView` extracts the numeric
+features that decision trees, selectors, and per-image encoder configurators
+consume — variance, edge density, chroma sharpness, palette population, DCT
+energy, alpha statistics, AQ-map and noise-floor estimates, and (behind the
+opt-in `hdr` cargo feature) source-direct HDR / wide-gamut / bit-depth signals
+that codecs use to **detect when a format descriptor over-promises and the
+actual pixel content is encodable in something smaller**.
 
 ```toml
 [dependencies]
 zenanalyze = "0.2.0"
-# Naming the source PixelDescriptor / ColorPrimaries off a result needs zenpixels too:
-zenpixels = { version = "0.3.1", default-features = false }
+# Naming the source PixelFormat / Primaries off a result needs zenpixels too:
+zenpixels = { version = "0.6.0", default-features = false }
 # Opt in to the still-settling XYB color-loss + deprecated palette-density signals:
 # zenanalyze = { version = "0.2.0", features = ["experimental"] }
 # Opt in to source-direct HDR / wide-gamut / bit-depth signals (the depth tier):
@@ -120,7 +120,7 @@ format stays stable across versions. `FeatureSet` has full `const fn` set math
 time. `AnalysisQuery` is intentionally opaque: sampling budgets are crate
 invariants, not per-call knobs.
 
-For a packed RGB8 buffer the convenience entry skips the `PixelSlice` ceremony:
+For a packed RGB8 buffer the convenience entry skips the `PixelView` ceremony:
 
 ```rust
 // Panicking — for known-good inputs (freshly decoded buffers).
@@ -132,17 +132,17 @@ let r = zenanalyze::analyze_features_rgb8(&rgb_bytes, w, h, &q);
 let r = zenanalyze::try_analyze_features_rgb8(&rgb_bytes, w, h, &q)?;
 ```
 
-Codecs read the source `PixelDescriptor` directly off the result for encode-side
-metadata decisions:
+Codecs read the source `PixelFormat` directly off the result for encode-side
+metadata decisions (and `source_planar_layout()` when analyzed from a `PlanarView`):
 
 ```rust
-let descriptor = results.source_descriptor();
-match descriptor.primaries {
-    zenpixels::ColorPrimaries::Bt709     => /* sRGB-class */,
-    zenpixels::ColorPrimaries::DisplayP3 => /* P3 wide-gamut */,
-    zenpixels::ColorPrimaries::Bt2020    => /* Rec.2020 / HDR */,
-    zenpixels::ColorPrimaries::AdobeRgb  => /* AdobeRGB */,
-    _ => /* unknown / future */,
+let format = results.source_format();
+match format.primaries() {
+    Some(zenpixels::Primaries::Bt709)     => /* sRGB-class */,
+    Some(zenpixels::Primaries::DisplayP3) => /* P3 wide-gamut */,
+    Some(zenpixels::Primaries::Bt2020)    => /* Rec.2020 / HDR */,
+    Some(zenpixels::Primaries::AdobeRgb)  => /* AdobeRGB */,
+    _ => /* custom / unknown / gray */,
 }
 ```
 
@@ -209,7 +209,7 @@ let decision = predictor.predict(&input)?;
 ```
 
 For the common packed-8-bit case, `feature_vector_packed8` avoids naming
-`zenpixels::PixelSlice` at the codec picker boundary:
+`zenpixels::PixelView` at the codec picker boundary:
 
 ```rust
 let mut input = vec![0.0f32; MODEL_FEATURE_IDS.len()];
@@ -224,8 +224,10 @@ let ok = zenanalyze::feature_vector_packed8(
 );
 ```
 
-For higher bit depth, non-sRGB transfer functions, wide-gamut descriptors, or
-HDR feature ids, build a `zenpixels::PixelSlice` and call `feature_vector`. The
+For higher bit depth, non-sRGB transfer functions, wide-gamut formats, planar
+YCbCr, or HDR feature ids, pass a `zenpixels::PixelView` (`feature_vector`),
+`PlanarView` (`feature_vector_planar`), or `ImageSignalView`
+(`feature_vector_signal`). The
 typed zenanalyze API remains available, but codec crates do not need to re-export
 `AnalysisFeature`, `FeatureSet`, `AnalysisQuery`, or `AnalysisResults` just to
 run inference.
@@ -324,8 +326,8 @@ unless noted):
 ### Source-direct HDR / wide-gamut / bit-depth tier (`hdr` feature)
 
 These 16 features are gated behind the `hdr` cargo feature (ids 32–39, 46, 47,
-212–217). They read source samples without going through `RowConverter`, since
-`RowConverter` doesn't tonemap — a 4000-nit PQ source and a 100-nit-clipped
+212–217). They read source samples without going through `RowPlan`, since
+SDR display conversion doesn't tonemap — a 4000-nit PQ source and a 100-nit-clipped
 SDR source would otherwise produce byte-identical RGB8 streams.
 
 | Feature | Drives |
@@ -372,10 +374,14 @@ modes before encoding, saving real bytes on real corpora.
 
 ## Wide gamut, HDR, and bit depth
 
-`analyze_features` accepts every layout `zenpixels-convert::RowConverter` can
-ingest — RGB8 / RGBA8 / BGRA8, RGB16 / RGBA16, RGB-F32 / RGBA-F32 (linear, sRGB,
-PQ, HLG), grayscale variants, all primaries (sRGB / Display P3 / Rec.2020 /
-AdobeRGB). One entry, no opt-in step. The principle: per-image codec decisions
+`analyze_features` accepts every layout `zenpixels-convert::RowPlan` can
+ingest — RGB8 / RGBA8 / BGRA8 / BGR8, RGB16 / RGBA16, packed 10/12-bit
+(`BitPacking::{Lsb, Msb, Shifted}`), `SignalRange::Narrow`, RGB-F16 / RGB-F32 /
+RGBA-F32 (linear, sRGB, PQ, HLG, extended SDR), grayscale variants, all
+primaries (sRGB / Display P3 / Rec.2020 / AdobeRGB / `CustomPrimaries`), and
+`analyze_planar` / `analyze_signal` stream `PlanarView` YCbCr / NV12 / P010 /
+planar RGB in bands with zero full-frame allocation. One entry, no opt-in step.
+The principle: per-image codec decisions
 don't usually break on a few LSBs of luma drift, they break on the analyzer
 refusing to run.
 
@@ -399,12 +405,13 @@ what differs is the per-channel weight that lands it there. No conversion, no
 clipping, just the right matrix. See `src/luma.rs`.
 
 **HDR f32 / linear inputs.** Standard tiers see what an SDR display would
-show — `RowConverter` clips out-of-[0, 1] linear values, applies the sRGB
+show — display conversion clips out-of-[0, 1] linear values, applies the sRGB
 OETF, and narrows to u8. That's the legitimate input for SDR-calibrated
 thresholds; tonemapping a 4 000-nit highlight into a visible mid-tone
 before measuring "high-frequency-energy ratio" would just lie about what's
 there. The above-clip signal lives in `tier_depth`, which reads the source
-samples directly via `PixelSlice::row` (bypassing `RowConverter` entirely)
+samples directly via `PixelView::row` (or banded planar strips, bypassing
+SDR conversion entirely)
 and decodes through the descriptor's transfer function — sRGB / BT.709 /
 Gamma 2.2 / Linear / PQ / HLG — to linear nits. Two views of the same
 source: the SDR-display view for trained thresholds, the source-direct view
@@ -463,7 +470,7 @@ that the RGB8 narrowing destroys.
 ```rust
 #[non_exhaustive]
 pub enum AnalyzeError {
-    Convert(String),                                  // RowConverter setup failed
+    Convert(String),                                  // RowPlan / planar setup failed
     InvalidInput(String),                             // user-supplied bad layout / length
     OutOfMemory { bytes_requested: Option<usize> },   // future fallible-alloc path
     Internal(String),                                 // unexpected
@@ -501,12 +508,13 @@ a request actually saves is the leave-one-out column of the per-feature grid,
 
 Tier 1/2/3 + Palette read RGB8 via `RowStream`, which has three internal paths:
 
-- **Native** (zero-copy) — RGB8-byte-layout-compatible inputs. Sub-slice straight from the source.
-- **StripAlpha8** (zero RowConverter, scratch-only) — RGBA8 / BGRA8 / Rgbx8 / Bgrx8. Tight strip-and-maybe-swap into the row scratch. Skips the RowConverter alloc + plan + per-row CPU work.
-- **Convert** — everything else (16-bit, f32, grayscale, CMYK, …) goes through `RowConverter` row-by-row.
+- **Native** (zero-copy, zero scratch) — full-range non-HDR RGB8 inputs. Sub-slice straight from the source.
+- **Fast8** (zero `RowPlan`, scratch-only) — full-range non-HDR RGBA8 / BGRA8 / RGBX8 / BGRX8 / BGR8 (`garb` SIMD) and Gray8 / GrayA8 (`#[autoversion]`).
+- **Planar** — banded `PlanarView` streaming via `zenpixels-convert::reconstruct_planar_rows_into` (~240 KB scratch at 4K).
+- **Convert** — everything else (16-bit, 10/12-bit packed, narrow range, f16/f32, CMYK, …) goes through `RowPlan` (with `Accelerators::ALL`) row-by-row.
 
 Alpha and `tier_depth` always read source bytes directly, never through
-`RowStream` — a load-bearing detail for HDR (RowConverter doesn't tonemap;
+`RowStream` — a load-bearing detail for HDR (SDR conversion doesn't tonemap;
 its narrowing clips PQ / HLG into sRGB-display).
 
 ## Performance
@@ -529,14 +537,14 @@ Release build, AVX2, no `target-cpu=native`, full `FeatureSet::SUPPORTED`:
 | RGB8 / Rgbx8 with sRGB / wide-gamut primaries | 9.5 ms | `Native` (zero-copy slice subindex) |
 | RGBA8 | 10.9 ms | `StripAlpha8` (garb SIMD strip) |
 | BGRA8 | 12.0 ms | `StripAlpha8` (garb SIMD strip + swap) |
-| RGB16 | 24.7 ms | `Convert` (zenpixels-convert RowConverter) |
+| RGB16 | 24.7 ms | `Convert` (zenpixels-convert RowPlan) |
 | RGBA16 | 28.6 ms | `Convert` (zenpixels-convert handles strip + narrow) |
 
 The RGBA8 strip uses `garb::bytes::rgba_to_rgb` / `bgra_to_rgb`
 (SIMD-dispatched via `archmage::incant!`) — measured 7× faster than
 the previous in-tree scalar strip on a 2048-px row, dropping the
 RGBA8 overhead vs RGB8 baseline from +5.8 ms to +1.4 ms. The 16-bit
-input paths cost more because RowConverter does transfer-function-
+input paths cost more because `RowPlan` does transfer-function-
 aware narrowing — that's the correct tool for genuinely
 heterogeneous input.
 
@@ -680,7 +688,7 @@ zenanalyze:
 
 | Path | Identity | Status |
 |---|---|---|
-| [`zenpredict/`](https://github.com/imazen/zenanalyze/tree/main/zenpredict) | **Rust runtime** — zero-copy MLP loader (ZNPR v3 binary format), forward pass, masked argmin, typed metadata, feature-space OOD bounds (output-space OOD + two-shot rescue behind the `advanced` feature). Used by codec pickers (`zenjpeg`/`zenwebp`/`zenavif`/`zenjxl`) and by `zensim` V0.4 perceptual scoring | Crate, `0.2.x` |
+| [`zenpredict/`](https://github.com/imazen/zenanalyze/tree/main/zenpredict) | **Rust runtime** — zero-copy MLP loader (ZNPR v3/v4 binary format), forward pass, masked argmin, typed metadata, feature-space OOD bounds (output-space OOD + two-shot rescue behind the `advanced` feature). Used by codec pickers (`zenjpeg`/`zenwebp`/`zenavif`/`zenjxl`) and by `zensim` perceptual scoring | Crate, `0.3.x` |
 | [`zenpicker/`](https://github.com/imazen/zenanalyze/tree/main/zenpicker) | **Codec-family meta-picker** — given features + target quality + an allowed-family mask, picks `{jpeg, webp, jxl, avif, png, gif}`; per-codec pickers then resolve the family into a concrete encoder config. Wraps `zenpredict::Predictor` | Crate, `0.1.x` |
 | [`zentrain/`](https://github.com/imazen/zenanalyze/tree/main/zentrain) | **Python training pipeline** — pareto sweep harness, teacher fit, distill, ablation, holdout probes, safety reports, bake to ZNPR v3 (via `tools/bake_picker.py` → `zenpredict-bake`). Produces both meta-picker and per-codec bakes | Tooling, in-repo |
 

@@ -3,8 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*", "*-v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,6 +27,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.repository_owner == 'imazen'
     name: Test (${{ matrix.os }} / ${{ matrix.features }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -111,6 +114,7 @@ jobs:
         run: cargo build -p zenpicker --examples
 
   zenpredict:
+    if: github.repository_owner == 'imazen'
     name: zenpredict (${{ matrix.os }} / ${{ matrix.features }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -149,6 +153,7 @@ jobs:
     # zenbench `predict` bench don't silently bit-rot (clippy --all-targets
     # compiles benches + examples too).
     name: zenpredict-bake (ubuntu)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -176,6 +181,7 @@ jobs:
     # real bakes via ZENPREDICT_VIZ_BAKES (a sibling checkout) and is
     # skipped HERE, explicitly — the test itself fails loud when unset.
     name: zenpredict-viz (ubuntu)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -194,6 +200,7 @@ jobs:
         run: cargo build -p zenpredict-viz --target wasm32-unknown-unknown
 
   cross:
+    if: github.repository_owner == 'imazen'
     name: Cross (${{ matrix.target }})
     runs-on: ubuntu-latest
     env:
@@ -253,6 +260,7 @@ jobs:
     # them from bit-rotting. Run from `zentrain/tools` so the sibling modules import
     # by name.
     name: zentrain pytests (ubuntu)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -293,6 +301,7 @@ jobs:
     # is text-derived and platform-independent; only this live re-extraction check
     # is arch-pinned. Bless with ZENANALYZE_BLESS_GOLDEN=1 on x86_64.
     name: golden-reference (x86_64)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -326,6 +335,7 @@ jobs:
     # MUST be byte-identical everywhere (also asserted in-test against the blessed
     # hash). x86 + both ARM flavours cover the interesting spread.
     name: rsqrt-probe (${{ matrix.os }})
+    if: github.repository_owner == 'imazen'
     strategy:
       fail-fast: false
       matrix:

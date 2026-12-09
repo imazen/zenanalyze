@@ -4,8 +4,15 @@
 
 ### QUEUED BREAKING CHANGES
 
-- Implementation modules are private; import their canonical root exports.
-  `OptimizeConfig` and `bake_optimized_with` are now available at the root.
+<!-- Breaking changes that ship together in the next minor release. -->
+
+## [0.1.0] - 2026-12-09
+
+Initial crates.io release of `zenpredict-bake` (targeting `zenpredict 0.3.0`).
+
+### Breaking / API Surface
+
+- Implementation modules are private; import canonical root exports (`OptimizeConfig` and `bake_optimized_with` are re-exported at the crate root).
 
 ### Added
 

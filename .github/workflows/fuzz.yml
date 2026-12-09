@@ -48,6 +48,7 @@ jobs:
   # would gate nothing these targets can actually exercise, and ci.yml already
   # covers the libraries themselves across its platform matrix.
   targets:
+    if: github.repository_owner == 'imazen'
     name: Fuzz targets compile
     runs-on: ubuntu-latest
     steps:

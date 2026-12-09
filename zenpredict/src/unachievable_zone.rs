@@ -130,8 +130,7 @@ pub struct ZoneFallback {
     pub scalar: Option<f32>,
 }
 
-/// Parse the packed unachievable-zone wire blob (see the [module docs](self)
-/// for the byte layout) into an [`UnachievableZones`].
+/// Parse the packed unachievable-zone wire blob into an [`UnachievableZones`].
 ///
 /// An empty input yields an empty table (the "no zones" case). Returns
 /// [`PredictError::Truncated`] if the blob ends mid-record.

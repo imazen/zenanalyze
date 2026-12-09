@@ -12,17 +12,13 @@ zenanalyze = { path = "../..", default-features = false }
 zenpixels = { version = "0.6.0", default-features = false, features = ["std", "icc"] }
 zenpixels-legacy = { package = "zenpixels", version = "=0.2.14", default-features = false }
 
-zenpixels-convert = { version = "0.6.0", default-features = false, features = ["std", "hdr-transfers", "oklab", "fast"] }
+zenpixels-convert = { version = "0.6.1", default-features = false, features = ["std", "hdr-transfers", "oklab", "fast"] }
 zenpixels-convert-legacy = { package = "zenpixels-convert", version = "=0.2.14", default-features = false }
 
 [dev-dependencies]
 archmage = { version = "0.9.33", features = ["macros", "avx512"] }
-linear-srgb = { version = "0.6.13", features = ["transfer"] }
+linear-srgb = { version = "0.7.1", features = ["transfer"] }
 magetypes = { version = "0.9.33", features = ["avx512"] }
-
-[patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "9275ef19827c371ac3829101a344abd069b038dc" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "9275ef19827c371ac3829101a344abd069b038dc" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("avx512"))'] }

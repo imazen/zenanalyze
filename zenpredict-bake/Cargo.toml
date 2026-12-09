@@ -9,11 +9,13 @@ keywords = ["mlp", "inference", "zero-copy", "bake", "znpr"]
 categories = ["multimedia::images", "encoding"]
 authors = ["Lilith River <lilith@imazen.io>"]
 rust-version = "1.93"
-readme = "README.md"
+readme = "README.crates.md"
 exclude = [
-  # Integration tests and benches — local-only, not useful to crates.io consumers
+  # Integration tests, benches, examples, and Python qualification scripts
   "tests/**",
   "benches/**",
+  "examples/**",
+  "tools/**",
 ]
 
 [lib]
@@ -53,9 +55,9 @@ required-features = ["fit-yj"]
 # The reader side: zenpredict-bake round-trips against the parser
 # in its own tests, and the JSON-bake CLI parses + verifies the bake
 # before writing.
-zenpredict = { version = "0.2.0", path = "../zenpredict", default-features = false, features = ["std", "simd", "baking"] }
+zenpredict = { version = "0.3.0", path = "../zenpredict", default-features = false, features = ["std", "simd", "baking"] }
 bytemuck = { version = "1.25.2", default-features = false, features = ["derive"] }
-serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 # LZ4 encoder + decoder. Always pulled — whole-bake compression is
 # built into bake() unconditionally (gated by BakeRequest.compressed),
@@ -77,11 +79,11 @@ zenbench = "0.1.12"
 # variants). Re-pull zenpredict with `advanced` enabled for tests
 # only; runtime consumers of zenpredict-bake (the JSON-bake CLI)
 # don't need advanced API.
-zenpredict = { version = "0.2.0", path = "../zenpredict", default-features = false, features = ["std", "advanced", "simd", "baking"] }
+zenpredict = { version = "0.3.0", path = "../zenpredict", default-features = false, features = ["std", "advanced", "simd", "baking"] }
 # Full producer->consumer loop test: build a zenanalyze_api::Request from a baked
 # Model's accessors and negotiate an Offer. Dev-only — the baker doesn't depend
 # on the contract.
-zenanalyze-api = { version = "0.1.0", path = "../zenanalyze-api" }
+zenanalyze-api = { version = "0.1.1", path = "../zenanalyze-api" }
 
 [[bench]]
 name = "predict"

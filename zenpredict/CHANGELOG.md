@@ -4,12 +4,6 @@
 
 ### QUEUED BREAKING CHANGES
 
-- `Predictor::new` returns `Result<_, PredictError>` for fallible scratch allocation.
-- `Metadata::get`/`iter` yield borrowed entries by value; model metadata access
-  no longer allocates or reparses the complete metadata blob.
-- `Header`, `LayerEntry`, `Section`, `wire` and `input_program` require `baking`.
-- no_std dense layers use fused FMA, and all builds use libm transcendentals;
-  historical platform-dependent last bits change deliberately.
 <!-- Breaking changes that ship together in the next minor (0.x patch
      bumps stay non-breaking). Persist across patch releases. Only
      clear when the breaking release ships. -->
@@ -18,13 +12,21 @@
   `WeightStorage` variant pattern-matching has a stable accessor
   pair (likely `LayerView::weights() -> &WeightStorage<'_>`).
 
+## [0.3.0] - 2026-12-09
+
+### Breaking Changes
+
+- `Predictor::new` now returns `Result<Predictor<'_>, PredictError>` for fallible scratch allocation.
+- `Metadata::get` and `Metadata::iter` yield borrowed entries by value; model metadata access no longer allocates or reparses the complete metadata blob.
+- Producer/wire types (`Header`, `LayerEntry`, `Section`, `wire`, and `input_program`) are gated behind the `baking` Cargo feature so serving-only runtimes stay lean.
+- `no_std` dense layers use fused FMA and all builds use `libm` transcendentals; historical platform-dependent last bits change deliberately.
+
 ### Added
 
-- Explicit source-input programs, Softplus, SiLU and research max pairs.
-- Aligned model storage and consolidated predictor scratch use bytemuck fast
-  fallible zeroed allocations. F32/I8 models omit the unused F16 cache index.
-- Opt-in `generic-powf` trial uses `magemath` 0.1.1 Full/HIGHP for every power
-  transform. Default math stays libm; this feature is a distinct numeric policy.
+- Explicit source-input programs (`InputProgram`, ZNPR v4 when required), native unit-temperature `Softplus` and `SiLU` activation operators, and opt-in research ReLU max pairs.
+- Aligned model storage and consolidated predictor scratch via `bytemuck` fallible zeroed allocations; F32/I8 models omit the unused F16 cache index.
+- Opt-in `generic-powf` feature using `magemath 0.1.1` Full/HIGHP for power transforms (default math remains `libm`).
+- Compatible `archmage` / `magetypes` `0.9.33` caret requirements and `lz4_flex 0.14.2` safe checked decoding.
 
 ## [0.2.0] - 2026-11-06
 

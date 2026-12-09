@@ -1,8 +1,6 @@
 # Changelog
 
-## [0.1.1] - unreleased
-
-> `Cargo.toml` is at `0.1.1`; crates.io still serves `0.1.0`.
+## [0.1.1] - 2026-12-09
 
 **0.1.1 = 0.1.0 + one enum variant.** That is the whole release.
 

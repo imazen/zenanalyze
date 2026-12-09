@@ -15,6 +15,9 @@ exclude = [
   ".github/**",
   ".gitignore",
   ".claude/**",
+  "justfile",
+  "codecov.yml",
+  "assets/**",
   # Dev-only documentation and session notes
   "CLAUDE.md",
   "CONTEXT-HANDOFF.md",
@@ -22,13 +25,18 @@ exclude = [
   "recovery_cycle_summary_2026-05-13.md",
   "zensim_champion_log.md",
   # Internal planning docs (external users don't need migration plans)
+  "MIGRATION.md",
   "MIGRATION_PLAN.md",
-  # Research/training artifacts — not part of the Rust library
+  # Tests, benches, examples, and research/training artifacts — not needed to build the library
+  "tests/**",
+  "benches/**",
+  "examples/**",
   "benchmarks/**",
   "docs/**",
   "scripts/**",
   "tools/**",
   "zentrain/**",
+  "apidoc/**",
 ]
 
 [lib]
@@ -101,7 +109,7 @@ _dev = ["archmage/testable_dispatch"]
 # extraction lives in this crate while the shared contract carries data.
 zenanalyze-api = { version = "0.1.1", path = "zenanalyze-api", optional = true }
 zenpixels = { version = "0.6.0", default-features = false, features = ["std", "icc"] }
-zenpixels-convert = { version = "0.6.0", default-features = false, features = ["std", "hdr-transfers", "oklab", "fast"] }
+zenpixels-convert = { version = "0.6.1", default-features = false, features = ["std", "hdr-transfers", "oklab", "fast"] }
 # Keep the entire compatible 0.9.x line eligible; checked by dependency-policy.
 archmage = { version = "0.9.33", features = ["macros", "avx512"] }
 magetypes = { version = "0.9.33", features = ["avx512"] }
@@ -109,16 +117,16 @@ magetypes = { version = "0.9.33", features = ["avx512"] }
 # `bgra_to_rgb`, etc.) via `archmage::incant!` — used by the
 # `RowStream::StripAlpha8` fast path. Measured ~7× speedup over the
 # in-tree scalar strip on a 2048-px row (0.13 µs vs 0.94 µs at 4 MP).
-garb = { version = "0.2.9", default-features = false, features = ["std", "experimental"] }
+garb = { version = "0.3.0", default-features = false, features = ["std"] }
 # `transfer` feature exposes scalar PQ / HLG / sRGB / BT.709 EOTFs used by
 # the source-direct HDR / depth tier (`tier_depth`).
-linear-srgb = { version = "0.6.13", features = ["transfer"] }
+linear-srgb = { version = "0.7.1", features = ["transfer"] }
 
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 # Mitchell-sharp renditioning for the imazen-26 training-corpus build
 # (render_imazen26_variants example). Example-only.
-zenresize = "0.3.1"
+zenresize = "0.4.0"
 # Interleaved/paired microbench harness for the linear-intermediate
 # representation A/B (bench_linear_repr example). Example-only.
 zenbench = "0.1.12"
@@ -272,11 +280,3 @@ harness = false
 [[example]]
 name = "budget_decision_ab"
 required-features = ["api"]
-
-# Unpublished sibling qualification: one pixel type identity across consumers.
-[patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
-
-# The example-only resampler shares the same pixel type identity.
-zenresize = { git = "https://github.com/imazen/zenresize", rev = "26103a4e06593f7ec0c3b05485b35fb7c1bd9e83" }
