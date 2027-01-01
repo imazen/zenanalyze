@@ -53,6 +53,7 @@ not need monomorphization.
 | `run_xyb444` / `run_xyb_bq` / `run_csl` | `Xyb444ColorLoss` / `XybBquarterChromaLoss` / `ChromaSubsampleDctLoss` requested (`experimental`) | re-walk the `RowStream` for the XYB / subsample color-loss features |
 | `run_linear_light` | `query.linear_light()` | `RowStream::new_normalized_linear` — every content tier reads diffuse-white-normalized linear RGB; off by default (zero-copy fast paths) |
 | `run_clip` | `run_linear_light && query.diffuse_white_clip()` | clamp the content tiers at diffuse white |
+| `matte` | `query.matte()` | optional background matte composited onto meaningful alpha (`Straight`/`Premultiplied`, unless `SampleClaims::all_opaque`) before RGB/linear analysis; `None` takes zero-copy / SIMD fast paths |
 
 Two more parameters are budgets, not gates: `pixel_budget`
 (`DEFAULT_PIXEL_BUDGET`) and `hf_max_blocks` (`DEFAULT_HF_MAX_BLOCKS`).

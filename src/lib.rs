@@ -332,6 +332,7 @@ struct DispatchPlan {
     run_depth: bool,
     run_linear_light: bool,
     run_clip: bool,
+    matte: Option<zenpixels::Color>,
     pixel_budget: usize,
     hf_max_blocks: usize,
 }
@@ -376,6 +377,7 @@ impl DispatchPlan {
         let run_depth = features.intersects(feature::DEPTH_FEATURES);
         let run_linear_light = query.linear_light();
         let run_clip = run_linear_light && query.diffuse_white_clip();
+        let matte = query.matte();
 
         let pixel_budget = if cfg!(feature = "full-budgets") {
             usize::MAX
@@ -407,6 +409,7 @@ impl DispatchPlan {
             run_depth,
             run_linear_light,
             run_clip,
+            matte,
             pixel_budget,
             hf_max_blocks,
         }
@@ -511,6 +514,7 @@ pub fn analyze_features(
                 plan.run_csl,
                 plan.run_linear_light,
                 plan.run_clip,
+                plan.matte,
             )?;
             raw.into_results(plan.features, geometry, source_format.clone(), None)
         }};
@@ -656,6 +660,7 @@ pub fn analyze_planar(
                 plan.run_csl,
                 plan.run_linear_light,
                 plan.run_clip,
+                plan.matte,
             )?;
             raw.into_results(
                 plan.features,
@@ -932,6 +937,7 @@ fn analyze_specialized_raw<const PAL: bool, const T2: bool, const T3: bool, cons
     run_csl: bool,
     run_linear_light: bool,
     run_clip: bool,
+    matte: Option<zenpixels::Color>,
 ) -> Result<(feature::RawAnalysis, feature::ImageGeometry), AnalyzeError> {
     let width = slice.width();
     let height = slice.height();
@@ -953,9 +959,10 @@ fn analyze_specialized_raw<const PAL: bool, const T2: bool, const T3: bool, cons
     let _ = run_depth;
 
     let mut stream = if run_linear_light {
-        RowStream::new_normalized_linear(slice, run_clip).map_err(AnalyzeError::Convert)?
+        RowStream::new_normalized_linear_with_matte(slice, run_clip, matte)
+            .map_err(AnalyzeError::Convert)?
     } else {
-        RowStream::new(slice).map_err(AnalyzeError::Convert)?
+        RowStream::new_with_matte(slice, matte).map_err(AnalyzeError::Convert)?
     };
 
     let mut raw = feature::RawAnalysis::default();
@@ -1018,6 +1025,7 @@ fn analyze_planar_specialized_raw<
     run_csl: bool,
     run_linear_light: bool,
     run_clip: bool,
+    matte: Option<zenpixels::Color>,
 ) -> Result<(feature::RawAnalysis, feature::ImageGeometry), AnalyzeError> {
     let width = planar.width();
     let height = planar.height();
@@ -1038,9 +1046,10 @@ fn analyze_planar_specialized_raw<
     let _ = run_depth;
 
     let mut stream = if run_linear_light {
-        RowStream::from_planar_normalized_linear(planar, run_clip).map_err(AnalyzeError::Convert)?
+        RowStream::from_planar_normalized_linear_with_matte(planar, run_clip, matte)
+            .map_err(AnalyzeError::Convert)?
     } else {
-        RowStream::from_planar(planar).map_err(AnalyzeError::Convert)?
+        RowStream::from_planar_with_matte(planar, matte).map_err(AnalyzeError::Convert)?
     };
 
     let mut raw = feature::RawAnalysis::default();
@@ -1107,6 +1116,7 @@ pub fn __analyze_internal(
         true,  // chroma_subsample_dct_loss
         false, // run_linear_light — oracle / dense extraction stays gamma
         false, // run_clip — gamma path, no clip
+        None,  // matte — oracle / dense extraction discards alpha
     )?;
     Ok(raw.into_results(query.features, geometry, source_format, None))
 }
@@ -1134,7 +1144,7 @@ pub(crate) fn analyze_full_raw_for_test(
     let run_depth = cfg!(feature = "experimental");
     analyze_specialized_raw::<true, true, true, true>(
         view, pb, hf, true, true, true, true, true, run_depth, true, true, true, true, true, false,
-        false,
+        false, None,
     )
 }
 

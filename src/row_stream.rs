@@ -18,11 +18,12 @@ use core::ops::Range;
 use archmage::autoversion;
 use linear_srgb::precise::linear_to_srgb_extended;
 use zenpixels::{
-    ChannelOrder, ChromaSiting, ColorSpace, PixelFormat, PixelView, PixelViewMut, PlanarView,
-    PlaneRole, Primaries, SampleLayout, SampleType, SignalRange, Transfer,
+    AlphaMode, BitPacking, ChannelOrder, ChromaSiting, Color, ColorSpace, PixelFormat, PixelView,
+    PixelViewMut, PlanarView, PlaneRole, Primaries, SampleLayout, SampleType, SignalRange,
+    Transfer,
 };
 use zenpixels_convert::{
-    Accelerators, ConvertPolicy, PlanarReconstructionOptions, RowPlan,
+    Accelerators, AlphaPolicy, ConvertPolicy, PlanarReconstructionOptions, RowPlan,
     reconstruct_planar_rows_into, reconstructed_planar_format,
 };
 
@@ -100,13 +101,34 @@ enum PlanarPost {
     DirectRgb8,
     /// `recon_buf` is packed `RGBA8` — strip alpha via `garb::bytes::rgba_to_rgb`.
     StripRgba8,
+    /// `recon_buf` is packed `RGBA8` — composite alpha onto a matte via `RowPlan`.
+    CompositeRgba8(Box<RowPlan>),
     /// `recon_buf` is `RGBF32` / `RGBAF32` HDR -> `HdrAnalysisConverter` -> `rgb8_band`.
     Hdr(Box<HdrAnalysisConverter>),
+    /// `recon_buf` is `RGBAF32` HDR with matte -> `LinearAnalysisConverter` +
+    /// linear alpha composite + sRGB quant -> `rgb8_band`.
+    HdrMatted {
+        converter: Box<LinearAnalysisConverter>,
+        alpha: AlphaSpec,
+        matte_lin: [f32; 3],
+        lin_row: Vec<u8>,
+        unpremul_row: Vec<u8>,
+    },
     /// `recon_buf` is `RGBF32` / `RGBAF32` -> `LinearAnalysisConverter` -> `lin_band`.
     Linear {
         converter: Box<LinearAnalysisConverter>,
         scale: f32,
         clip: bool,
+    },
+    /// `recon_buf` is `RGBAF32` with matte -> `LinearAnalysisConverter` +
+    /// linear alpha composite -> `lin_band`.
+    LinearMatted {
+        converter: Box<LinearAnalysisConverter>,
+        alpha: AlphaSpec,
+        matte_lin: [f32; 3],
+        scale: f32,
+        clip: bool,
+        unpremul_row: Vec<u8>,
     },
 }
 
@@ -129,7 +151,12 @@ struct PlanarBandCache<'a> {
 }
 
 impl<'a> PlanarBandCache<'a> {
-    fn new(planar: &'a PlanarView<'a>, linear_light: bool, clip: bool) -> Result<Self, String> {
+    fn new(
+        planar: &'a PlanarView<'a>,
+        linear_light: bool,
+        clip: bool,
+        matte: Option<Color>,
+    ) -> Result<Self, String> {
         let width = planar.width();
         let width_usize = width as usize;
         let has_alpha = planar.plane_by_role(PlaneRole::Alpha).is_some();
@@ -137,6 +164,13 @@ impl<'a> PlanarBandCache<'a> {
         let color = planar.color().unwrap_or(&default_color);
         let tf = color.transfer().unwrap_or(Transfer::Unknown);
         let is_hdr = matches!(tf, Transfer::Pq | Transfer::Hlg(_));
+        let needs_matte = matte.is_some()
+            && has_alpha
+            && matches!(
+                planar.effective_alpha(),
+                Some(AlphaMode::Straight | AlphaMode::Premultiplied) | None
+            )
+            && !planar.attached_claims().all_opaque;
 
         let use_f32_recon = linear_light || is_hdr;
         let recon_layout = match (use_f32_recon, has_alpha) {
@@ -166,7 +200,6 @@ impl<'a> PlanarBandCache<'a> {
 
         let (post, rgb8_band, lin_band) = if linear_light {
             let scale = anchor_scale_for_color(color);
-            let converter = Box::new(LinearAnalysisConverter::new(&recon_format, width)?);
             let lin_bytes = (band_rows as usize)
                 .checked_mul(width_usize)
                 .and_then(|n| n.checked_mul(12))
@@ -175,17 +208,37 @@ impl<'a> PlanarBandCache<'a> {
             lb.try_reserve_exact(lin_bytes)
                 .map_err(|e| format!("planar linear band allocation failed: {e}"))?;
             lb.resize(lin_bytes, 0);
-            (
-                PlanarPost::Linear {
-                    converter,
-                    scale,
-                    clip,
-                },
-                Vec::new(),
-                lb,
-            )
+            if let (true, Some(matte_color)) = (needs_matte, matte) {
+                let converter = Box::new(LinearAnalysisConverter::new(&recon_format, width)?);
+                let alpha = AlphaSpec::from_format(&recon_format)
+                    .ok_or_else(|| "planar matte requires an alpha channel".to_string())?;
+                let matte_lin = matte_in_converter_linear(matte_color, scale);
+                let unpremul_row = alloc_unpremul_row(alpha, &converter, width)?;
+                (
+                    PlanarPost::LinearMatted {
+                        converter,
+                        alpha,
+                        matte_lin,
+                        scale,
+                        clip,
+                        unpremul_row,
+                    },
+                    Vec::new(),
+                    lb,
+                )
+            } else {
+                let converter = Box::new(LinearAnalysisConverter::new(&recon_format, width)?);
+                (
+                    PlanarPost::Linear {
+                        converter,
+                        scale,
+                        clip,
+                    },
+                    Vec::new(),
+                    lb,
+                )
+            }
         } else if is_hdr {
-            let converter = Box::new(HdrAnalysisConverter::new(&recon_format, width)?);
             let rgb_bytes = (band_rows as usize)
                 .checked_mul(width_usize)
                 .and_then(|n| n.checked_mul(3))
@@ -194,7 +247,35 @@ impl<'a> PlanarBandCache<'a> {
             rb.try_reserve_exact(rgb_bytes)
                 .map_err(|e| format!("planar rgb8 band allocation failed: {e}"))?;
             rb.resize(rgb_bytes, 0);
-            (PlanarPost::Hdr(converter), rb, Vec::new())
+            if let (true, Some(matte_color)) = (needs_matte, matte) {
+                let converter = Box::new(LinearAnalysisConverter::new(&recon_format, width)?);
+                let alpha = AlphaSpec::from_format(&recon_format)
+                    .ok_or_else(|| "planar HDR matte requires an alpha channel".to_string())?;
+                let matte_lin = matte_in_converter_linear(matte_color, 1.0);
+                let lin_row_bytes = width_usize
+                    .checked_mul(12)
+                    .ok_or_else(|| "planar HDR matte row overflow".to_string())?;
+                let mut lin_row = Vec::new();
+                lin_row
+                    .try_reserve_exact(lin_row_bytes)
+                    .map_err(|e| format!("planar HDR matte row allocation failed: {e}"))?;
+                lin_row.resize(lin_row_bytes, 0);
+                let unpremul_row = alloc_unpremul_row(alpha, &converter, width)?;
+                (
+                    PlanarPost::HdrMatted {
+                        converter,
+                        alpha,
+                        matte_lin,
+                        lin_row,
+                        unpremul_row,
+                    },
+                    rb,
+                    Vec::new(),
+                )
+            } else {
+                let converter = Box::new(HdrAnalysisConverter::new(&recon_format, width)?);
+                (PlanarPost::Hdr(converter), rb, Vec::new())
+            }
         } else if has_alpha {
             let rgb_bytes = (band_rows as usize)
                 .checked_mul(width_usize)
@@ -204,7 +285,16 @@ impl<'a> PlanarBandCache<'a> {
             rb.try_reserve_exact(rgb_bytes)
                 .map_err(|e| format!("planar rgb8 band allocation failed: {e}"))?;
             rb.resize(rgb_bytes, 0);
-            (PlanarPost::StripRgba8, rb, Vec::new())
+            if let (true, Some(matte_color)) = (needs_matte, matte) {
+                let plan = Box::new(build_rgb8_plan_with_matte(
+                    &recon_format,
+                    Some(matte_color),
+                    true,
+                )?);
+                (PlanarPost::CompositeRgba8(plan), rb, Vec::new())
+            } else {
+                (PlanarPost::StripRgba8, rb, Vec::new())
+            }
         } else {
             (PlanarPost::DirectRgb8, Vec::new(), Vec::new())
         };
@@ -287,6 +377,19 @@ impl<'a> PlanarBandCache<'a> {
                     .unwrap();
                 }
             }
+            PlanarPost::CompositeRgba8(plan) => {
+                for i in 0..interior_rows {
+                    let src_off = i * self.recon_stride;
+                    let dst_off = i * rgb_row_len;
+                    plan.convert_row_at(
+                        b0 + i as u32,
+                        &self.recon_buf[src_off..src_off + self.recon_stride],
+                        &mut self.rgb8_band[dst_off..dst_off + rgb_row_len],
+                        width,
+                    )
+                    .expect("planar matte composite");
+                }
+            }
             PlanarPost::Hdr(converter) => {
                 for i in 0..interior_rows {
                     let src_off = i * self.recon_stride;
@@ -298,6 +401,33 @@ impl<'a> PlanarBandCache<'a> {
                     );
                 }
             }
+            PlanarPost::HdrMatted {
+                converter,
+                alpha,
+                matte_lin,
+                lin_row,
+                unpremul_row,
+            } => {
+                for i in 0..interior_rows {
+                    let src_off = i * self.recon_stride;
+                    let dst_off = i * rgb_row_len;
+                    let src = &self.recon_buf[src_off..src_off + self.recon_stride];
+                    convert_and_composite_linear_row(
+                        converter,
+                        src,
+                        *alpha,
+                        *matte_lin,
+                        width,
+                        unpremul_row,
+                        &mut lin_row[..lin_row_len],
+                    );
+                    quantize_hdr_linear_row(
+                        &lin_row[..lin_row_len],
+                        false,
+                        &mut self.rgb8_band[dst_off..dst_off + rgb_row_len],
+                    );
+                }
+            }
             PlanarPost::Linear { converter, .. } => {
                 for i in 0..interior_rows {
                     let src_off = i * self.recon_stride;
@@ -306,6 +436,28 @@ impl<'a> PlanarBandCache<'a> {
                         &self.recon_buf[src_off..src_off + self.recon_stride],
                         &mut self.lin_band[dst_off..dst_off + lin_row_len],
                         width,
+                    );
+                }
+            }
+            PlanarPost::LinearMatted {
+                converter,
+                alpha,
+                matte_lin,
+                unpremul_row,
+                ..
+            } => {
+                for i in 0..interior_rows {
+                    let src_off = i * self.recon_stride;
+                    let dst_off = i * lin_row_len;
+                    let src = &self.recon_buf[src_off..src_off + self.recon_stride];
+                    convert_and_composite_linear_row(
+                        converter,
+                        src,
+                        *alpha,
+                        *matte_lin,
+                        width,
+                        unpremul_row,
+                        &mut self.lin_band[dst_off..dst_off + lin_row_len],
                     );
                 }
             }
@@ -323,11 +475,15 @@ impl<'a> PlanarBandCache<'a> {
                 let off = ((y - self.cached_y0) as usize) * self.recon_stride;
                 dst[..row_len].copy_from_slice(&self.recon_buf[off..off + row_len]);
             }
-            PlanarPost::StripRgba8 | PlanarPost::Hdr(_) => {
+            PlanarPost::StripRgba8
+            | PlanarPost::CompositeRgba8(_)
+            | PlanarPost::Hdr(_)
+            | PlanarPost::HdrMatted { .. } => {
                 let off = ((y - self.cached_y0) as usize) * row_len;
                 dst[..row_len].copy_from_slice(&self.rgb8_band[off..off + row_len]);
             }
-            PlanarPost::Linear { scale, clip, .. } => {
+            PlanarPost::Linear { scale, clip, .. }
+            | PlanarPost::LinearMatted { scale, clip, .. } => {
                 let lin_len = (self.planar.width() as usize) * 12;
                 let off = ((y - self.cached_y0) as usize) * lin_len;
                 normalize_linear_row(
@@ -353,7 +509,10 @@ impl<'a> PlanarBandCache<'a> {
                     *d = b as f32;
                 }
             }
-            PlanarPost::StripRgba8 | PlanarPost::Hdr(_) => {
+            PlanarPost::StripRgba8
+            | PlanarPost::CompositeRgba8(_)
+            | PlanarPost::Hdr(_)
+            | PlanarPost::HdrMatted { .. } => {
                 let off = ((y - self.cached_y0) as usize) * row_len;
                 for (d, &b) in dst[..row_len]
                     .iter_mut()
@@ -362,7 +521,8 @@ impl<'a> PlanarBandCache<'a> {
                     *d = b as f32;
                 }
             }
-            PlanarPost::Linear { scale, clip, .. } => {
+            PlanarPost::Linear { scale, clip, .. }
+            | PlanarPost::LinearMatted { scale, clip, .. } => {
                 let lin_len = (self.planar.width() as usize) * 12;
                 let off = ((y - self.cached_y0) as usize) * lin_len;
                 normalize_linear_row_f32(
@@ -383,11 +543,15 @@ impl<'a> PlanarBandCache<'a> {
                 let off = ((y - self.cached_y0) as usize) * self.recon_stride;
                 &self.recon_buf[off..off + row_len]
             }
-            PlanarPost::StripRgba8 | PlanarPost::Hdr(_) => {
+            PlanarPost::StripRgba8
+            | PlanarPost::CompositeRgba8(_)
+            | PlanarPost::Hdr(_)
+            | PlanarPost::HdrMatted { .. } => {
                 let off = ((y - self.cached_y0) as usize) * row_len;
                 &self.rgb8_band[off..off + row_len]
             }
-            PlanarPost::Linear { scale, clip, .. } => {
+            PlanarPost::Linear { scale, clip, .. }
+            | PlanarPost::LinearMatted { scale, clip, .. } => {
                 let lin_len = (self.planar.width() as usize) * 12;
                 let off = ((y - self.cached_y0) as usize) * lin_len;
                 normalize_linear_row(
@@ -413,8 +577,11 @@ pub struct RowStream<'a> {
     /// Row-of-RGB8 scratch reused across `fetch_into` and `borrow_row`.
     /// Empty (`Vec::new()`) for `Inner::Native` and direct planar RGB8!
     scratch: Vec<u8>,
-    /// Intermediate `width * 3` f32 (as bytes) row for packed `LinearNormalized` only.
+    /// Intermediate `width * 3` f32 (as bytes) row for packed `LinearNormalized` / `HdrMatted`.
     lin_scratch: Vec<u8>,
+    /// Optional 1-row encoded-space unpremultiplication scratch (allocated only
+    /// for nonlinear `Premultiplied` inputs routed through `LinearAnalysisConverter`).
+    unpremul_scratch: Vec<u8>,
 }
 
 enum Inner<'a> {
@@ -431,13 +598,39 @@ enum Inner<'a> {
         view: PixelView<'a>,
         converter: Box<HdrAnalysisConverter>,
     },
+    HdrMatted {
+        view: PixelView<'a>,
+        converter: Box<LinearAnalysisConverter>,
+        alpha: AlphaSpec,
+        matte_lin: [f32; 3],
+        fused_u16_quant: bool,
+    },
     LinearNormalized {
         view: PixelView<'a>,
         converter: Box<LinearAnalysisConverter>,
         scale: f32,
         clip: bool,
     },
+    LinearNormalizedMatted {
+        view: PixelView<'a>,
+        converter: Box<LinearAnalysisConverter>,
+        alpha: AlphaSpec,
+        matte_lin: [f32; 3],
+        scale: f32,
+        clip: bool,
+    },
+    LinearNormalizedPlanMatted {
+        view: PixelView<'a>,
+        plan: Box<RowPlan>,
+        scale: f32,
+        clip: bool,
+    },
     Planar(Box<PlanarBandCache<'a>>),
+}
+
+#[inline]
+fn is_neutral_gray(c: Color) -> bool {
+    c.rgb_linear[0] == c.rgb_linear[1] && c.rgb_linear[1] == c.rgb_linear[2]
 }
 
 impl<'a> RowStream<'a> {
@@ -446,6 +639,17 @@ impl<'a> RowStream<'a> {
     /// `RGBA8`/`RGBX8`/`BGRA8`/`BGRX8`/`BGR8`/`Gray8`/`GrayA8`, `HdrAnalysisConverter`
     /// for `Pq`/`Hlg`, or `RowPlan` (with `Accelerators::ALL`) otherwise.
     pub fn new(view: PixelView<'a>) -> Result<Self, String> {
+        Self::new_with_matte(view, None)
+    }
+
+    /// Build a row stream over `view`, optionally compositing meaningful alpha
+    /// (`Straight` or `Premultiplied`, unless proven opaque via `SampleClaims`)
+    /// onto `matte` via `zenpixels-convert::AlphaPolicy::CompositeOnto`.
+    ///
+    /// When `matte` is `None`, or when the source carries no meaningful alpha
+    /// (or is proven opaque), this takes the exact same zero-copy / SIMD fast
+    /// paths as [`Self::new`].
+    pub fn new_with_matte(view: PixelView<'a>, matte: Option<Color>) -> Result<Self, String> {
         let width = view.width();
         let height = view.height();
         let format = view.format();
@@ -459,8 +663,15 @@ impl<'a> RowStream<'a> {
 
         let primaries = color.primaries().unwrap_or(Primaries::Bt709);
         let luma_weights = LumaWeights::for_color_space(color);
-        let known_grayscale = matches!(order, ChannelOrder::Gray | ChannelOrder::GrayAlpha)
-            || view.attached_claims().all_grayscale;
+        let has_meaningful_alpha = matches!(
+            color.alpha(),
+            AlphaMode::Straight | AlphaMode::Premultiplied
+        ) && !view.attached_claims().all_opaque;
+        let effective_matte = if has_meaningful_alpha { matte } else { None };
+        let matte_introduces_chroma = effective_matte.is_some_and(|c| !is_neutral_gray(c));
+        let known_grayscale = !matte_introduces_chroma
+            && (matches!(order, ChannelOrder::Gray | ChannelOrder::GrayAlpha)
+                || view.attached_claims().all_grayscale);
 
         let is_u8_full_range =
             sample == SampleType::U8 && packing.is_full() && range == SignalRange::Full;
@@ -475,71 +686,87 @@ impl<'a> RowStream<'a> {
         let is_gray_display_color =
             matches!(color, ColorSpace::Gray { .. }) && !matches!(tf, Transfer::Linear) && !is_hdr;
 
-        let (inner, needs_scratch) =
-            if is_u8_full_range && is_rgb_like_color && order == ChannelOrder::Rgb && !is_hdr {
-                (Inner::Native(view), false)
-            } else if is_u8_full_range && is_rgb_like_color && !is_hdr {
-                match order {
-                    ChannelOrder::Rgba | ChannelOrder::Rgbx => (
-                        Inner::Fast8 {
-                            view,
-                            kind: Fast8Kind::Rgba,
-                        },
-                        true,
-                    ),
-                    ChannelOrder::Bgra | ChannelOrder::Bgrx => (
-                        Inner::Fast8 {
-                            view,
-                            kind: Fast8Kind::Bgra,
-                        },
-                        true,
-                    ),
-                    ChannelOrder::Bgr => (
-                        Inner::Fast8 {
-                            view,
-                            kind: Fast8Kind::Bgr,
-                        },
-                        true,
-                    ),
-                    _ => {
-                        let plan = build_rgb8_plan(format)?;
-                        (
-                            Inner::Convert {
-                                view,
-                                plan: Box::new(plan),
-                            },
-                            true,
-                        )
-                    }
+        let mut lin_scratch = Vec::new();
+        let mut unpremul_scratch = Vec::new();
+        let inner = if let Some(matte_color) = effective_matte {
+            if is_hdr {
+                let converter = Box::new(LinearAnalysisConverter::new(format, width)?);
+                let alpha = AlphaSpec::from_format(format)
+                    .ok_or_else(|| "HDR matte compositing requires an alpha channel".to_string())?;
+                let matte_lin = matte_in_converter_linear(matte_color, 1.0);
+                let lin_bytes = (width as usize)
+                    .checked_mul(12)
+                    .ok_or_else(|| "HDR matte row scratch overflow".to_string())?;
+                lin_scratch
+                    .try_reserve_exact(lin_bytes)
+                    .map_err(|e| format!("HDR matte row scratch allocation failed: {e}"))?;
+                lin_scratch.resize(lin_bytes, 0);
+                unpremul_scratch = alloc_unpremul_row(alpha, &converter, width)?;
+                Inner::HdrMatted {
+                    view,
+                    converter,
+                    alpha,
+                    matte_lin,
+                    fused_u16_quant: sample == SampleType::U16,
                 }
-            } else if is_u8_full_range
-                && is_gray_display_color
-                && matches!(order, ChannelOrder::Gray | ChannelOrder::GrayAlpha)
-            {
-                let kind = if order == ChannelOrder::Gray {
-                    Fast8Kind::Gray
-                } else {
-                    Fast8Kind::GrayAlpha
-                };
-                (Inner::Fast8 { view, kind }, true)
-            } else if is_hdr {
-                let converter = Box::new(HdrAnalysisConverter::new(format, width)?);
-                (Inner::HdrCompatibility { view, converter }, true)
             } else {
-                let plan = build_rgb8_plan(format)?;
-                (
+                // Match the unmatted / `all_opaque` target color space exactly:
+                // formats that take `Inner::Fast8` when unmatted preserve source
+                // primaries & transfer; all other non-HDR formats convert to `RGB8_SRGB`.
+                let preserve_source_color = is_u8_full_range
+                    && ((is_rgb_like_color
+                        && matches!(order, ChannelOrder::Rgba | ChannelOrder::Bgra))
+                        || (is_gray_display_color && order == ChannelOrder::GrayAlpha));
+                let plan =
+                    build_rgb8_plan_with_matte(format, Some(matte_color), preserve_source_color)?;
+                Inner::Convert {
+                    view,
+                    plan: Box::new(plan),
+                }
+            }
+        } else if is_u8_full_range && is_rgb_like_color && order == ChannelOrder::Rgb && !is_hdr {
+            Inner::Native(view)
+        } else if is_u8_full_range && is_rgb_like_color && !is_hdr {
+            match order {
+                ChannelOrder::Rgba | ChannelOrder::Rgbx => Inner::Fast8 {
+                    view,
+                    kind: Fast8Kind::Rgba,
+                },
+                ChannelOrder::Bgra | ChannelOrder::Bgrx => Inner::Fast8 {
+                    view,
+                    kind: Fast8Kind::Bgra,
+                },
+                ChannelOrder::Bgr => Inner::Fast8 {
+                    view,
+                    kind: Fast8Kind::Bgr,
+                },
+                _ => {
+                    let plan = build_rgb8_plan_with_matte(format, None, false)?;
                     Inner::Convert {
                         view,
                         plan: Box::new(plan),
-                    },
-                    true,
-                )
+                    }
+                }
+            }
+        } else if is_u8_full_range
+            && is_gray_display_color
+            && matches!(order, ChannelOrder::Gray | ChannelOrder::GrayAlpha)
+        {
+            let kind = if order == ChannelOrder::Gray {
+                Fast8Kind::Gray
+            } else {
+                Fast8Kind::GrayAlpha
             };
-
-        let scratch = if needs_scratch {
-            vec![0u8; (width as usize).saturating_mul(3)]
+            Inner::Fast8 { view, kind }
+        } else if is_hdr {
+            let converter = Box::new(HdrAnalysisConverter::new(format, width)?);
+            Inner::HdrCompatibility { view, converter }
         } else {
-            Vec::new()
+            let plan = build_rgb8_plan_with_matte(format, None, false)?;
+            Inner::Convert {
+                view,
+                plan: Box::new(plan),
+            }
         };
 
         Ok(Self {
@@ -549,48 +776,111 @@ impl<'a> RowStream<'a> {
             primaries,
             luma_weights,
             known_grayscale,
-            scratch,
-            lin_scratch: Vec::new(),
+            // Allocated lazily on first `borrow_row` / `fetch_f32_into`, so
+            // streaming `fetch_into` callers never pay for an unused extra row.
+            scratch: Vec::new(),
+            lin_scratch,
+            unpremul_scratch,
         })
     }
 
     /// Build a row stream that emits **diffuse-white-normalized linear-light**
     /// RGB8 / f32 (opt-in; for `AnalysisQuery::with_linear_light`).
     pub fn new_normalized_linear(view: PixelView<'a>, clip: bool) -> Result<Self, String> {
+        Self::new_normalized_linear_with_matte(view, clip, None)
+    }
+
+    /// Build a normalized linear-light row stream, optionally compositing
+    /// meaningful alpha onto `matte`.
+    pub fn new_normalized_linear_with_matte(
+        view: PixelView<'a>,
+        clip: bool,
+        matte: Option<Color>,
+    ) -> Result<Self, String> {
         let width = view.width();
         let height = view.height();
         let format = view.format();
         let color = format.color();
         let scale = anchor_scale_for_color(color);
-        let converter = Box::new(LinearAnalysisConverter::new(format, width)?);
         let primaries = color.primaries().unwrap_or(Primaries::Bt709);
         let luma_weights = LumaWeights::for_color_space(color);
-        let known_grayscale = matches!(
-            format.layout().order(),
-            ChannelOrder::Gray | ChannelOrder::GrayAlpha
-        ) || view.attached_claims().all_grayscale;
-        let w = width as usize;
-        Ok(Self {
-            inner: Inner::LinearNormalized {
+        let has_meaningful_alpha = matches!(
+            color.alpha(),
+            AlphaMode::Straight | AlphaMode::Premultiplied
+        ) && !view.attached_claims().all_opaque;
+        let effective_matte = if has_meaningful_alpha { matte } else { None };
+        let matte_introduces_chroma = effective_matte.is_some_and(|c| !is_neutral_gray(c));
+        let known_grayscale = !matte_introduces_chroma
+            && (matches!(
+                format.layout().order(),
+                ChannelOrder::Gray | ChannelOrder::GrayAlpha
+            ) || view.attached_claims().all_grayscale);
+        let lin_bytes = (width as usize)
+            .checked_mul(12)
+            .ok_or_else(|| "linear row scratch overflow".to_string())?;
+        let mut lin_scratch = Vec::new();
+        lin_scratch
+            .try_reserve_exact(lin_bytes)
+            .map_err(|e| format!("linear row scratch allocation failed: {e}"))?;
+        lin_scratch.resize(lin_bytes, 0);
+        let mut unpremul_scratch = Vec::new();
+        let inner = if let Some(matte_color) = effective_matte {
+            if let Some(alpha) = AlphaSpec::from_format(format) {
+                let converter = Box::new(LinearAnalysisConverter::new(format, width)?);
+                let matte_lin = matte_in_converter_linear(matte_color, scale);
+                unpremul_scratch = alloc_unpremul_row(alpha, &converter, width)?;
+                Inner::LinearNormalizedMatted {
+                    view,
+                    converter,
+                    alpha,
+                    matte_lin,
+                    scale,
+                    clip,
+                }
+            } else {
+                let plan = Box::new(build_linear_f32_plan_with_matte(format, matte_color)?);
+                Inner::LinearNormalizedPlanMatted {
+                    view,
+                    plan,
+                    scale,
+                    clip,
+                }
+            }
+        } else {
+            let converter = Box::new(LinearAnalysisConverter::new(format, width)?);
+            Inner::LinearNormalized {
                 view,
                 converter,
                 scale,
                 clip,
-            },
+            }
+        };
+        Ok(Self {
+            inner,
             width,
             height,
             primaries,
             luma_weights,
             known_grayscale,
-            scratch: vec![0u8; w * 3],
-            lin_scratch: vec![0u8; w * 3 * 4],
+            scratch: Vec::new(),
+            lin_scratch,
+            unpremul_scratch,
         })
     }
 
     /// Build a seam-free banded row stream over a [`PlanarView`] (zero
     /// full-frame allocation, 0-bit parity with full-frame `reconstruct_to_buf`).
     pub fn from_planar(planar: &'a PlanarView<'a>) -> Result<Self, String> {
-        Self::from_planar_inner(planar, false, false)
+        Self::from_planar_inner(planar, false, false, None)
+    }
+
+    /// Build a seam-free banded row stream over a [`PlanarView`], optionally
+    /// compositing an alpha plane onto `matte`.
+    pub fn from_planar_with_matte(
+        planar: &'a PlanarView<'a>,
+        matte: Option<Color>,
+    ) -> Result<Self, String> {
+        Self::from_planar_inner(planar, false, false, matte)
     }
 
     /// Build a seam-free banded diffuse-white-normalized linear-light row
@@ -599,13 +889,24 @@ impl<'a> RowStream<'a> {
         planar: &'a PlanarView<'a>,
         clip: bool,
     ) -> Result<Self, String> {
-        Self::from_planar_inner(planar, true, clip)
+        Self::from_planar_inner(planar, true, clip, None)
+    }
+
+    /// Build a seam-free banded diffuse-white-normalized linear-light row
+    /// stream over a [`PlanarView`], optionally compositing onto `matte`.
+    pub fn from_planar_normalized_linear_with_matte(
+        planar: &'a PlanarView<'a>,
+        clip: bool,
+        matte: Option<Color>,
+    ) -> Result<Self, String> {
+        Self::from_planar_inner(planar, true, clip, matte)
     }
 
     fn from_planar_inner(
         planar: &'a PlanarView<'a>,
         linear_light: bool,
         clip: bool,
+        matte: Option<Color>,
     ) -> Result<Self, String> {
         let width = planar.width();
         let height = planar.height();
@@ -613,19 +914,19 @@ impl<'a> RowStream<'a> {
         let color = planar.color().unwrap_or(&default_color);
         let primaries = color.primaries().unwrap_or(Primaries::Bt709);
         let luma_weights = LumaWeights::for_color_space(color);
+        let has_alpha = planar.plane_by_role(PlaneRole::Alpha).is_some();
+        let matte_introduces_chroma = has_alpha
+            && !planar.attached_claims().all_opaque
+            && matte.is_some_and(|c| !is_neutral_gray(c));
         let is_mono = planar.plane_by_role(PlaneRole::Y).is_some()
             && planar.plane_by_role(PlaneRole::Cb).is_none()
             && planar.plane_by_role(PlaneRole::Cr).is_none()
             && planar.plane_by_role(PlaneRole::CbCr).is_none()
             && planar.plane_by_role(PlaneRole::CrCb).is_none();
-        let known_grayscale = is_mono || planar.attached_claims().all_grayscale;
+        let known_grayscale =
+            !matte_introduces_chroma && (is_mono || planar.attached_claims().all_grayscale);
 
-        let cache = Box::new(PlanarBandCache::new(planar, linear_light, clip)?);
-        let scratch = if linear_light {
-            vec![0u8; (width as usize).saturating_mul(3)]
-        } else {
-            Vec::new()
-        };
+        let cache = Box::new(PlanarBandCache::new(planar, linear_light, clip, matte)?);
 
         Ok(Self {
             inner: Inner::Planar(cache),
@@ -634,8 +935,9 @@ impl<'a> RowStream<'a> {
             primaries,
             luma_weights,
             known_grayscale,
-            scratch,
+            scratch: Vec::new(),
             lin_scratch: Vec::new(),
+            unpremul_scratch: Vec::new(),
         })
     }
 
@@ -695,6 +997,29 @@ impl<'a> RowStream<'a> {
             Inner::HdrCompatibility { view, converter } => {
                 converter.convert_row(view.row(y), &mut dst[..len], self.width);
             }
+            Inner::HdrMatted {
+                view,
+                converter,
+                alpha,
+                matte_lin,
+                fused_u16_quant,
+            } => {
+                let src = view.row(y);
+                convert_and_composite_linear_row(
+                    converter,
+                    src,
+                    *alpha,
+                    *matte_lin,
+                    self.width,
+                    &mut self.unpremul_scratch,
+                    &mut self.lin_scratch[..len * 4],
+                );
+                quantize_hdr_linear_row(
+                    &self.lin_scratch[..len * 4],
+                    *fused_u16_quant,
+                    &mut dst[..len],
+                );
+            }
             Inner::LinearNormalized {
                 view,
                 converter,
@@ -703,6 +1028,37 @@ impl<'a> RowStream<'a> {
             } => {
                 let src = view.row(y);
                 converter.convert_row(src, &mut self.lin_scratch[..len * 4], self.width);
+                normalize_linear_row(&self.lin_scratch[..len * 4], *scale, *clip, &mut dst[..len]);
+            }
+            Inner::LinearNormalizedMatted {
+                view,
+                converter,
+                alpha,
+                matte_lin,
+                scale,
+                clip,
+            } => {
+                let src = view.row(y);
+                convert_and_composite_linear_row(
+                    converter,
+                    src,
+                    *alpha,
+                    *matte_lin,
+                    self.width,
+                    &mut self.unpremul_scratch,
+                    &mut self.lin_scratch[..len * 4],
+                );
+                normalize_linear_row(&self.lin_scratch[..len * 4], *scale, *clip, &mut dst[..len]);
+            }
+            Inner::LinearNormalizedPlanMatted {
+                view,
+                plan,
+                scale,
+                clip,
+            } => {
+                let src = view.row(y);
+                plan.convert_row_at(y, src, &mut self.lin_scratch[..len * 4], self.width)
+                    .expect("RowPlan::convert_row_at");
                 normalize_linear_row(&self.lin_scratch[..len * 4], *scale, *clip, &mut dst[..len]);
             }
             Inner::Planar(cache) => {
@@ -720,6 +1076,17 @@ impl<'a> RowStream<'a> {
         );
         let len = self.width as usize * 3;
         assert!(dst.len() >= len, "dst too small for one RGB f32 row");
+        if !matches!(
+            self.inner,
+            Inner::Native(_)
+                | Inner::LinearNormalized { .. }
+                | Inner::LinearNormalizedMatted { .. }
+                | Inner::LinearNormalizedPlanMatted { .. }
+                | Inner::Planar(_)
+        ) && self.scratch.len() < len
+        {
+            self.scratch.resize(len, 0);
+        }
         match &mut self.inner {
             Inner::LinearNormalized {
                 view,
@@ -729,6 +1096,47 @@ impl<'a> RowStream<'a> {
             } => {
                 let src = view.row(y);
                 converter.convert_row(src, &mut self.lin_scratch[..len * 4], self.width);
+                normalize_linear_row_f32(
+                    &self.lin_scratch[..len * 4],
+                    *scale,
+                    *clip,
+                    &mut dst[..len],
+                );
+            }
+            Inner::LinearNormalizedMatted {
+                view,
+                converter,
+                alpha,
+                matte_lin,
+                scale,
+                clip,
+            } => {
+                let src = view.row(y);
+                convert_and_composite_linear_row(
+                    converter,
+                    src,
+                    *alpha,
+                    *matte_lin,
+                    self.width,
+                    &mut self.unpremul_scratch,
+                    &mut self.lin_scratch[..len * 4],
+                );
+                normalize_linear_row_f32(
+                    &self.lin_scratch[..len * 4],
+                    *scale,
+                    *clip,
+                    &mut dst[..len],
+                );
+            }
+            Inner::LinearNormalizedPlanMatted {
+                view,
+                plan,
+                scale,
+                clip,
+            } => {
+                let src = view.row(y);
+                plan.convert_row_at(y, src, &mut self.lin_scratch[..len * 4], self.width)
+                    .expect("RowPlan::convert_row_at");
                 normalize_linear_row_f32(
                     &self.lin_scratch[..len * 4],
                     *scale,
@@ -767,6 +1175,32 @@ impl<'a> RowStream<'a> {
                     *d = b as f32;
                 }
             }
+            Inner::HdrMatted {
+                view,
+                converter,
+                alpha,
+                matte_lin,
+                fused_u16_quant,
+            } => {
+                let src = view.row(y);
+                convert_and_composite_linear_row(
+                    converter,
+                    src,
+                    *alpha,
+                    *matte_lin,
+                    self.width,
+                    &mut self.unpremul_scratch,
+                    &mut self.lin_scratch[..len * 4],
+                );
+                quantize_hdr_linear_row(
+                    &self.lin_scratch[..len * 4],
+                    *fused_u16_quant,
+                    &mut self.scratch[..len],
+                );
+                for (d, &b) in dst[..len].iter_mut().zip(&self.scratch[..len]) {
+                    *d = b as f32;
+                }
+            }
             Inner::Planar(cache) => {
                 cache.fetch_f32(y, &mut dst[..len]);
             }
@@ -781,6 +1215,18 @@ impl<'a> RowStream<'a> {
             self.height
         );
         let len = self.width as usize * 3;
+        if !matches!(self.inner, Inner::Native(_)) && self.scratch.len() < len {
+            let needs_scratch = match &self.inner {
+                Inner::Planar(cache) => matches!(
+                    cache.post,
+                    PlanarPost::Linear { .. } | PlanarPost::LinearMatted { .. }
+                ),
+                _ => true,
+            };
+            if needs_scratch {
+                self.scratch.resize(len, 0);
+            }
+        }
         match &mut self.inner {
             Inner::Native(view) => &view.row(y)[..len],
             Inner::Fast8 { view, kind } => {
@@ -802,6 +1248,30 @@ impl<'a> RowStream<'a> {
                 converter.convert_row(view.row(y), &mut self.scratch[..len], self.width);
                 &self.scratch[..len]
             }
+            Inner::HdrMatted {
+                view,
+                converter,
+                alpha,
+                matte_lin,
+                fused_u16_quant,
+            } => {
+                let src = view.row(y);
+                convert_and_composite_linear_row(
+                    converter,
+                    src,
+                    *alpha,
+                    *matte_lin,
+                    self.width,
+                    &mut self.unpremul_scratch,
+                    &mut self.lin_scratch[..len * 4],
+                );
+                quantize_hdr_linear_row(
+                    &self.lin_scratch[..len * 4],
+                    *fused_u16_quant,
+                    &mut self.scratch[..len],
+                );
+                &self.scratch[..len]
+            }
             Inner::LinearNormalized {
                 view,
                 converter,
@@ -810,6 +1280,49 @@ impl<'a> RowStream<'a> {
             } => {
                 let src = view.row(y);
                 converter.convert_row(src, &mut self.lin_scratch[..len * 4], self.width);
+                normalize_linear_row(
+                    &self.lin_scratch[..len * 4],
+                    *scale,
+                    *clip,
+                    &mut self.scratch[..len],
+                );
+                &self.scratch[..len]
+            }
+            Inner::LinearNormalizedMatted {
+                view,
+                converter,
+                alpha,
+                matte_lin,
+                scale,
+                clip,
+            } => {
+                let src = view.row(y);
+                convert_and_composite_linear_row(
+                    converter,
+                    src,
+                    *alpha,
+                    *matte_lin,
+                    self.width,
+                    &mut self.unpremul_scratch,
+                    &mut self.lin_scratch[..len * 4],
+                );
+                normalize_linear_row(
+                    &self.lin_scratch[..len * 4],
+                    *scale,
+                    *clip,
+                    &mut self.scratch[..len],
+                );
+                &self.scratch[..len]
+            }
+            Inner::LinearNormalizedPlanMatted {
+                view,
+                plan,
+                scale,
+                clip,
+            } => {
+                let src = view.row(y);
+                plan.convert_row_at(y, src, &mut self.lin_scratch[..len * 4], self.width)
+                    .expect("RowPlan::convert_row_at");
                 normalize_linear_row(
                     &self.lin_scratch[..len * 4],
                     *scale,
@@ -852,18 +1365,475 @@ impl<'a> RowStream<'a> {
     }
 }
 
-/// Build a `RowPlan` converting `src` -> `RGB8_SRGB` with full SIMD
-/// `Accelerators::ALL`. Handles `Transfer::Unknown` by matching the historical
-/// sRGB display fallback when the target is `RGB8_SRGB`.
-fn build_rgb8_plan(src: &PixelFormat) -> Result<RowPlan, String> {
-    let policy = ConvertPolicy::permissive().with_accelerators(Accelerators::ALL);
+/// Alpha extraction descriptor for in-place linear-light matte compositing
+/// on top of `LinearAnalysisConverter` (used for HDR PQ/HLG and linear-light
+/// matted analysis where `RowPlan` requires rendering anchors).
+#[derive(Clone, Copy, Debug)]
+struct AlphaSpec {
+    pixel_bytes: usize,
+    color_channels: usize,
+    channel_bytes: usize,
+    alpha_offset: usize,
+    sample: SampleType,
+    packing: BitPacking,
+    premultiplied: bool,
+    narrow: bool,
+}
+
+impl AlphaSpec {
+    fn from_format(format: &PixelFormat) -> Option<Self> {
+        let layout = format.layout();
+        let (channels, alpha_channel) = match layout.order() {
+            ChannelOrder::Rgba | ChannelOrder::Bgra => (4usize, 3usize),
+            ChannelOrder::GrayAlpha => (2usize, 1usize),
+            _ => return None,
+        };
+        let sample = layout.sample();
+        let ch_bytes = match sample {
+            SampleType::U8 => 1usize,
+            SampleType::U16 | SampleType::F16 => 2usize,
+            SampleType::F32 => 4usize,
+            _ => return None,
+        };
+        let premultiplied = format.color().alpha() == AlphaMode::Premultiplied;
+        let narrow = format.color().range() == Some(SignalRange::Narrow);
+        Some(Self {
+            pixel_bytes: channels * ch_bytes,
+            color_channels: alpha_channel,
+            channel_bytes: ch_bytes,
+            alpha_offset: alpha_channel * ch_bytes,
+            sample,
+            packing: layout.packing(),
+            premultiplied,
+            narrow,
+        })
+    }
+
+    #[inline]
+    fn read_alpha(self, pixel: &[u8]) -> f32 {
+        let b = &pixel[self.alpha_offset..];
+        let raw = match self.sample {
+            SampleType::U8 => {
+                let v = b[0];
+                match self.packing {
+                    BitPacking::Full => f32::from(v) / 255.0,
+                    BitPacking::Msb { bits } => {
+                        let bits = bits.get().min(8);
+                        let max = (1u32 << bits) - 1;
+                        (u32::from(v >> (8 - bits)).min(max) as f32) / (max as f32)
+                    }
+                    BitPacking::Lsb { bits } => {
+                        let bits = bits.get().min(8);
+                        let max = (1u32 << bits) - 1;
+                        (u32::from(v).min(max) as f32) / (max as f32)
+                    }
+                    BitPacking::Shifted { bits, shift } => {
+                        let bits = bits.get().min(8);
+                        let max = (1u32 << bits) - 1;
+                        (u32::from(v >> shift.get()).min(max) as f32) / (max as f32)
+                    }
+                    _ => f32::from(v) / 255.0,
+                }
+            }
+            SampleType::U16 => {
+                let v = u16::from_ne_bytes([b[0], b[1]]);
+                match self.packing {
+                    BitPacking::Full => f32::from(v) / 65535.0,
+                    BitPacking::Msb { bits } => {
+                        let bits = bits.get().min(16);
+                        let max = (1u32 << bits) - 1;
+                        (u32::from(v >> (16 - bits)).min(max) as f32) / (max as f32)
+                    }
+                    BitPacking::Lsb { bits } => {
+                        let bits = bits.get().min(16);
+                        let max = (1u32 << bits) - 1;
+                        (u32::from(v).min(max) as f32) / (max as f32)
+                    }
+                    BitPacking::Shifted { bits, shift } => {
+                        let bits = bits.get().min(16);
+                        let max = (1u32 << bits) - 1;
+                        (u32::from(v >> shift.get()).min(max) as f32) / (max as f32)
+                    }
+                    _ => f32::from(v) / 65535.0,
+                }
+            }
+            SampleType::F16 => crate::alpha::f16_to_f32(u16::from_ne_bytes([b[0], b[1]])),
+            SampleType::F32 => f32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+            _ => 1.0,
+        };
+        if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Convert a matte [`Color`] to `LinearAnalysisConverter`'s BT.709 linear units
+/// (scaled by `1.0 / anchor_scale` so diffuse-white matte maps to `1.0` after
+/// `normalize_linear_row` multiplies by `anchor_scale`).
+fn matte_in_converter_linear(matte: Color, anchor_scale: f32) -> [f32; 3] {
+    let bt709 = match matte.primaries {
+        Primaries::Bt709 | Primaries::Unknown => matte.rgb_linear,
+        other => match zenpixels_convert::gamut::GamutMatrix::between(other, Primaries::Bt709) {
+            Some(m) => m.apply(matte.rgb_linear),
+            None => matte.rgb_linear,
+        },
+    };
+    if !(anchor_scale > 0.0 && anchor_scale.is_finite()) || anchor_scale == 1.0 {
+        return bt709;
+    }
+    bt709.map(|c| {
+        let mut q = (f64::from(c) / f64::from(anchor_scale)) as f32;
+        // Avoid 1-ULP downward rounding turning `q * anchor_scale` into
+        // `0.99999994`, which truncates `Color::WHITE` to 254 in `as u8`.
+        if c > 0.0 && q.is_finite() && q * anchor_scale < c {
+            q = q.next_up();
+        }
+        q
+    })
+}
+
+/// IEEE 754 binary32 -> binary16 (round-to-nearest-even) for encoded-space F16
+/// unpremultiplication before EOTF.
+#[inline]
+fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return if frac == 0 {
+            sign | 0x7c00
+        } else {
+            sign | 0x7e00 | ((frac >> 13) as u16)
+        };
+    }
+    let exp16 = exp - 127 + 15;
+    if exp16 >= 31 {
+        return sign | 0x7c00;
+    }
+    if exp16 <= 0 {
+        if exp16 < -10 {
+            return sign;
+        }
+        let mant = frac | 0x0080_0000;
+        let shift = (14 - exp16) as u32;
+        let half = (mant >> shift) as u16;
+        let rem = mant & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        let round = if rem > halfway || (rem == halfway && (half & 1) != 0) {
+            1
+        } else {
+            0
+        };
+        return sign | (half + round);
+    }
+    let half_mant = (frac >> 13) as u16;
+    let rem = frac & 0x1fff;
+    let round = if rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0) {
+        1
+    } else {
+        0
+    };
+    sign | (((exp16 as u16) << 10) + half_mant + round)
+}
+
+/// Fallibly allocate a 1-row encoded-space unpremultiplication buffer when
+/// `alpha` is premultiplied on a nonlinear transfer (0 bytes otherwise).
+fn alloc_unpremul_row(
+    alpha: AlphaSpec,
+    converter: &LinearAnalysisConverter,
+    width: u32,
+) -> Result<Vec<u8>, String> {
+    if !alpha.premultiplied || converter.is_linear_input() {
+        return Ok(Vec::new());
+    }
+    let bytes = (width as usize)
+        .checked_mul(alpha.pixel_bytes)
+        .ok_or_else(|| "unpremul row scratch overflow".to_string())?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(bytes)
+        .map_err(|e| format!("unpremul row scratch allocation failed: {e}"))?;
+    buf.resize(bytes, 0);
+    Ok(buf)
+}
+
+/// Unpremultiply an integer sample of `bits`-bit precision, preserving
+/// ITU-R narrow-range black level (`16 << (bits - 8)`) when `narrow` is true.
+#[inline]
+fn unpremul_int_code(v: u32, bits: u8, narrow: bool, a: f32) -> u32 {
+    let max = ((1u32 << bits) - 1) as f32;
+    let black = if narrow && bits >= 8 {
+        (16u32 << (bits - 8)) as f32
+    } else {
+        0.0
+    };
+    let unp = black + (v as f32 - black) / a;
+    unp.round().clamp(0.0, max) as u32
+}
+
+/// Unpremultiply color channels in encoded space (`c_straight = c_premul / a`)
+/// for nonlinear transfers prior to `LinearAnalysisConverter::convert_row`.
+fn unpremul_encoded_row(src_row: &[u8], alpha: AlphaSpec, dst_row: &mut [u8]) {
+    let ch_bytes = alpha.channel_bytes;
+    for (src_px, dst_px) in src_row
+        .chunks_exact(alpha.pixel_bytes)
+        .zip(dst_row.chunks_exact_mut(alpha.pixel_bytes))
+    {
+        let a = alpha.read_alpha(src_px);
+        if a <= 0.0 || a >= 1.0 {
+            dst_px.copy_from_slice(src_px);
+            continue;
+        }
+        dst_px[alpha.alpha_offset..].copy_from_slice(&src_px[alpha.alpha_offset..]);
+        for ch in 0..alpha.color_channels {
+            let off = ch * ch_bytes;
+            let s = &src_px[off..off + ch_bytes];
+            let d = &mut dst_px[off..off + ch_bytes];
+            match alpha.sample {
+                SampleType::F32 => {
+                    let v = f32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+                    d.copy_from_slice(&(v / a).to_ne_bytes());
+                }
+                SampleType::F16 => {
+                    let v = crate::alpha::f16_to_f32(u16::from_ne_bytes([s[0], s[1]]));
+                    d.copy_from_slice(&f32_to_f16(v / a).to_ne_bytes());
+                }
+                SampleType::U8 => {
+                    let v = s[0];
+                    d[0] = match alpha.packing {
+                        BitPacking::Full => {
+                            unpremul_int_code(u32::from(v), 8, alpha.narrow, a) as u8
+                        }
+                        BitPacking::Msb { bits } => {
+                            let bits = bits.get().min(8);
+                            let shift = 8 - bits;
+                            (unpremul_int_code(u32::from(v >> shift), bits, alpha.narrow, a) as u8)
+                                << shift
+                        }
+                        BitPacking::Lsb { bits } => {
+                            let bits = bits.get().min(8);
+                            unpremul_int_code(u32::from(v), bits, alpha.narrow, a) as u8
+                        }
+                        BitPacking::Shifted { bits, shift } => {
+                            let bits = bits.get().min(8);
+                            let sh = shift.get();
+                            (unpremul_int_code(u32::from(v >> sh), bits, alpha.narrow, a) as u8)
+                                << sh
+                        }
+                        _ => unpremul_int_code(u32::from(v), 8, alpha.narrow, a) as u8,
+                    };
+                }
+                SampleType::U16 => {
+                    let v = u16::from_ne_bytes([s[0], s[1]]);
+                    let out = match alpha.packing {
+                        BitPacking::Full => {
+                            unpremul_int_code(u32::from(v), 16, alpha.narrow, a) as u16
+                        }
+                        BitPacking::Msb { bits } => {
+                            let bits = bits.get().min(16);
+                            let shift = 16 - bits;
+                            (unpremul_int_code(u32::from(v >> shift), bits, alpha.narrow, a) as u16)
+                                << shift
+                        }
+                        BitPacking::Lsb { bits } => {
+                            let bits = bits.get().min(16);
+                            unpremul_int_code(u32::from(v), bits, alpha.narrow, a) as u16
+                        }
+                        BitPacking::Shifted { bits, shift } => {
+                            let bits = bits.get().min(16);
+                            let sh = shift.get();
+                            (unpremul_int_code(u32::from(v >> sh), bits, alpha.narrow, a) as u16)
+                                << sh
+                        }
+                        _ => unpremul_int_code(u32::from(v), 16, alpha.narrow, a) as u16,
+                    };
+                    d.copy_from_slice(&out.to_ne_bytes());
+                }
+                _ => d.copy_from_slice(s),
+            }
+        }
+    }
+}
+
+/// Convert `src_row` via `LinearAnalysisConverter` and composite onto
+/// `matte_lin` in linear BT.709 light. For nonlinear premultiplied inputs,
+/// unpremultiplies in encoded space before applying the EOTF so equivalent
+/// straight and premultiplied pixels match across PQ, HLG, and sRGB.
+#[inline]
+fn convert_and_composite_linear_row(
+    converter: &mut LinearAnalysisConverter,
+    src_row: &[u8],
+    alpha: AlphaSpec,
+    matte_lin: [f32; 3],
+    width: u32,
+    unpremul_buf: &mut [u8],
+    lin_bytes: &mut [u8],
+) {
+    let linear_premul = alpha.premultiplied && converter.is_linear_input();
+    if alpha.premultiplied && !converter.is_linear_input() {
+        let need = (width as usize) * alpha.pixel_bytes;
+        unpremul_encoded_row(&src_row[..need], alpha, &mut unpremul_buf[..need]);
+        converter.convert_row(&unpremul_buf[..need], lin_bytes, width);
+    } else {
+        converter.convert_row(src_row, lin_bytes, width);
+    }
+    composite_linear_row_inplace(src_row, alpha, linear_premul, matte_lin, lin_bytes);
+}
+
+/// Composite a `LinearAnalysisConverter` BT.709 linear-f32 row over `matte_lin`
+/// in place using alpha samples extracted from `src_row`.
+#[inline]
+fn composite_linear_row_inplace(
+    src_row: &[u8],
+    alpha: AlphaSpec,
+    linear_premul: bool,
+    matte_lin: [f32; 3],
+    lin_bytes: &mut [u8],
+) {
+    for (src_px, lin_px) in src_row
+        .chunks_exact(alpha.pixel_bytes)
+        .zip(lin_bytes.chunks_exact_mut(12))
+    {
+        let a = alpha.read_alpha(src_px);
+        if a >= 1.0 {
+            continue;
+        }
+        let out = if a <= 0.0 {
+            matte_lin
+        } else {
+            let r = f32::from_ne_bytes([lin_px[0], lin_px[1], lin_px[2], lin_px[3]]);
+            let g = f32::from_ne_bytes([lin_px[4], lin_px[5], lin_px[6], lin_px[7]]);
+            let b = f32::from_ne_bytes([lin_px[8], lin_px[9], lin_px[10], lin_px[11]]);
+            let inv_a = 1.0 - a;
+            if linear_premul {
+                [
+                    r + matte_lin[0] * inv_a,
+                    g + matte_lin[1] * inv_a,
+                    b + matte_lin[2] * inv_a,
+                ]
+            } else {
+                [
+                    r * a + matte_lin[0] * inv_a,
+                    g * a + matte_lin[1] * inv_a,
+                    b * a + matte_lin[2] * inv_a,
+                ]
+            }
+        };
+        lin_px[0..4].copy_from_slice(&out[0].to_ne_bytes());
+        lin_px[4..8].copy_from_slice(&out[1].to_ne_bytes());
+        lin_px[8..12].copy_from_slice(&out[2].to_ne_bytes());
+    }
+}
+
+/// Quantize a matted HDR linear BT.709 f32 row to RGB8 matching
+/// `HdrAnalysisConverter`'s sRGB quantization for opaque pixels.
+#[inline]
+fn quantize_hdr_linear_row(lin_bytes: &[u8], fused_u16_quant: bool, dst: &mut [u8]) {
+    if fused_u16_quant {
+        for (px, out) in lin_bytes.chunks_exact(12).zip(dst.chunks_exact_mut(3)) {
+            let r = f32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
+            let g = f32::from_ne_bytes([px[4], px[5], px[6], px[7]]);
+            let b = f32::from_ne_bytes([px[8], px[9], px[10], px[11]]);
+            out[0] = linear_srgb::default::linear_to_srgb_u8(r);
+            out[1] = linear_srgb::default::linear_to_srgb_u8(g);
+            out[2] = linear_srgb::default::linear_to_srgb_u8(b);
+        }
+    } else {
+        for (px, out) in lin_bytes.chunks_exact(12).zip(dst.chunks_exact_mut(3)) {
+            let r = f32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
+            let g = f32::from_ne_bytes([px[4], px[5], px[6], px[7]]);
+            let b = f32::from_ne_bytes([px[8], px[9], px[10], px[11]]);
+            out[0] = (linear_srgb::default::linear_to_srgb(r).clamp(0.0, 1.0) * 255.0)
+                .round_ties_even() as u8;
+            out[1] = (linear_srgb::default::linear_to_srgb(g).clamp(0.0, 1.0) * 255.0)
+                .round_ties_even() as u8;
+            out[2] = (linear_srgb::default::linear_to_srgb(b).clamp(0.0, 1.0) * 255.0)
+                .round_ties_even() as u8;
+        }
+    }
+}
+
+/// Destination RGB8 format for SDR matte compositing on paths whose unmatted
+/// fast path (`Fast8` / planar `StripRgba8`) preserves source primaries and
+/// transfer (including `Transfer::Linear` on U8 RGBA8).
+fn matte_rgb8_dst_format(src: &PixelFormat) -> PixelFormat {
+    let color = src.color();
+    let dst_tf = match color.transfer() {
+        Some(Transfer::Unknown | Transfer::Pq | Transfer::Hlg(_)) | None => Transfer::Srgb,
+        Some(other) => other,
+    };
+    let dst_color = if let Some(cp) = color.custom_primaries() {
+        ColorSpace::rgb_custom(*cp, dst_tf, SignalRange::Full, AlphaMode::None, None)
+    } else if let Some(primaries) = color.primaries() {
+        let p = if primaries == Primaries::Unknown {
+            Primaries::Bt709
+        } else {
+            primaries
+        };
+        ColorSpace::rgb(p, dst_tf, SignalRange::Full, AlphaMode::None, None)
+    } else {
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            dst_tf,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        )
+    };
+    PixelFormat::new(SampleLayout::RGB8, dst_color)
+        .unwrap_or_else(|_| zenpixels::formats::RGB8_SRGB.clone())
+}
+
+/// Build a `RowPlan` converting `src` -> RGB8 with full SIMD
+/// `Accelerators::ALL`, optionally compositing alpha onto `matte`.
+/// When `matte` is `Some` and `preserve_source_color` is `true` (matching the
+/// unmatted `Fast8` / planar `StripRgba8` target), preserves source primaries
+/// and transfer via [`matte_rgb8_dst_format`]; otherwise targets `RGB8_SRGB`
+/// so opaque pixels match the unmatted `RowPlan` target identically.
+fn build_rgb8_plan_with_matte(
+    src: &PixelFormat,
+    matte: Option<Color>,
+    preserve_source_color: bool,
+) -> Result<RowPlan, String> {
+    let mut policy = ConvertPolicy::permissive().with_accelerators(Accelerators::ALL);
+    let dst = if let Some(color) = matte {
+        policy = policy.with_alpha(AlphaPolicy::CompositeOnto(color));
+        if preserve_source_color {
+            matte_rgb8_dst_format(src)
+        } else {
+            zenpixels::formats::RGB8_SRGB.clone()
+        }
+    } else {
+        zenpixels::formats::RGB8_SRGB.clone()
+    };
     if src.color().transfer() == Some(Transfer::Unknown)
         && let Some(effective) = src.clone().try_with_transfer(Transfer::Srgb)
     {
-        return RowPlan::build(&effective, &zenpixels::formats::RGB8_SRGB, &policy, None)
+        return RowPlan::build(&effective, &dst, &policy, None)
             .map_err(|e| format!("RowPlan::build failed: {e:?}"));
     }
-    RowPlan::build(src, &zenpixels::formats::RGB8_SRGB, &policy, None)
+    RowPlan::build(src, &dst, &policy, None).map_err(|e| format!("RowPlan::build failed: {e:?}"))
+}
+
+/// Build a `RowPlan` converting `src` -> `RGBF32_LINEAR` with matte compositing.
+fn build_linear_f32_plan_with_matte(src: &PixelFormat, matte: Color) -> Result<RowPlan, String> {
+    let policy = ConvertPolicy::permissive()
+        .with_accelerators(Accelerators::ALL)
+        .with_alpha(AlphaPolicy::CompositeOnto(matte));
+    if src.color().transfer() == Some(Transfer::Unknown)
+        && let Some(effective) = src.clone().try_with_transfer(Transfer::Srgb)
+    {
+        return RowPlan::build(
+            &effective,
+            &zenpixels::formats::RGBF32_LINEAR,
+            &policy,
+            None,
+        )
+        .map_err(|e| format!("RowPlan::build failed: {e:?}"));
+    }
+    RowPlan::build(src, &zenpixels::formats::RGBF32_LINEAR, &policy, None)
         .map_err(|e| format!("RowPlan::build failed: {e:?}"))
 }
 
@@ -1039,5 +2009,90 @@ mod strip_tests {
             .with_assumed_claims(SampleClaims::NONE.with_all_grayscale(true));
         let stream = RowStream::new(v).unwrap();
         assert!(stream.is_known_grayscale());
+    }
+
+    #[test]
+    fn matted_row_stream_uses_lazy_scratch_for_fetch_into() {
+        let (w, h) = (32u32, 64u32);
+        let rgba = vec![128u8; (w * h * 4) as usize];
+        let v = PixelView::new(
+            &rgba,
+            w,
+            h,
+            (w * 4) as usize,
+            &zenpixels::formats::RGBA8_SRGB,
+        )
+        .unwrap();
+        let mut stream = RowStream::new_with_matte(v, Some(Color::WHITE)).unwrap();
+        assert_eq!(
+            stream.scratch.capacity(),
+            0,
+            "RowStream scratch stays unallocated until borrow_row/fetch_f32_into"
+        );
+        let mut dst = vec![0u8; (w * 3) as usize];
+        stream.fetch_into(0, &mut dst);
+        assert_eq!(
+            stream.scratch.capacity(),
+            0,
+            "fetch_into must not allocate internal scratch (bounded caller ring only)"
+        );
+    }
+
+    #[test]
+    fn hdr_pq_and_hlg_matte_row_stream_transparent_is_exact_matte_white() {
+        use zenpixels::HlgMode;
+        for tf in [Transfer::Pq, Transfer::Hlg(HlgMode::Scene)] {
+            let fmt = PixelFormat::new(
+                SampleLayout::RGBA16,
+                ColorSpace::rgb(
+                    Primaries::Bt2020,
+                    tf,
+                    SignalRange::Full,
+                    AlphaMode::Straight,
+                    None,
+                ),
+            )
+            .unwrap();
+            // 2 pixels: px0 fully transparent carrying bright red; px1 fully opaque mid-gray.
+            let mut row = Vec::with_capacity(16);
+            for s in [60000u16, 0, 0, 0, 30000, 30000, 30000, 65535] {
+                row.extend_from_slice(&s.to_ne_bytes());
+            }
+            let v = PixelView::new(&row, 2, 1, 16, &fmt).unwrap();
+
+            let mut s_gamma = RowStream::new_with_matte(v.clone(), Some(Color::WHITE)).unwrap();
+            let mut s_gamma_unmatted = RowStream::new(v.clone()).unwrap();
+            let rg = s_gamma.borrow_row(0);
+            let rgu = s_gamma_unmatted.borrow_row(0);
+            assert_eq!(&rg[0..3], &[255, 255, 255], "{tf:?} gamma a=0 -> white");
+            assert_eq!(&rg[3..6], &rgu[3..6], "{tf:?} gamma a=1 == unmatted");
+
+            let white_px = [255u8, 255, 255];
+            let v_white =
+                PixelView::new(&white_px, 1, 1, 3, &zenpixels::formats::RGB8_SRGB).unwrap();
+            let mut s_white_lin = RowStream::new_normalized_linear(v_white, true).unwrap();
+            let mut white_f32 = [0.0f32; 3];
+            s_white_lin.fetch_f32_into(0, &mut white_f32);
+            let white_u8 = s_white_lin.borrow_row(0).to_vec();
+
+            let mut s_lin =
+                RowStream::new_normalized_linear_with_matte(v.clone(), true, Some(Color::WHITE))
+                    .unwrap();
+            let mut s_lin_unmatted = RowStream::new_normalized_linear(v, true).unwrap();
+            let mut rl_f32 = [0.0f32; 6];
+            let mut rlu_f32 = [0.0f32; 6];
+            s_lin.fetch_f32_into(0, &mut rl_f32);
+            s_lin_unmatted.fetch_f32_into(0, &mut rlu_f32);
+            assert_eq!(&rl_f32[0..3], &white_f32, "{tf:?} linear f32 a=0 -> white");
+            assert_eq!(
+                &rl_f32[3..6],
+                &rlu_f32[3..6],
+                "{tf:?} linear f32 a=1 == unmatted"
+            );
+            let rl = s_lin.borrow_row(0);
+            let rlu = s_lin_unmatted.borrow_row(0);
+            assert_eq!(&rl[0..3], &white_u8[..], "{tf:?} linear u8 a=0 -> white");
+            assert_eq!(&rl[3..6], &rlu[3..6], "{tf:?} linear u8 a=1 == unmatted");
+        }
     }
 }

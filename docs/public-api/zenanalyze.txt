@@ -6,13 +6,13 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenanalyze.txt 220 lines (supported surface) | zenanalyze.features.txt 25 added (features: api,experimental,full-budgets,hdr) | zenanalyze.internal.txt 19 lines (19 hidden + 0 excluded-feature)
+# files: zenanalyze.txt 222 lines (supported surface) | zenanalyze.features.txt 25 added (features: api,experimental,full-budgets,hdr) | zenanalyze.internal.txt 19 lines (19 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 3
 #   pub types (struct/enum/trait/alias)        11
-#   pub consts/statics                         38
+#   pub consts/statics                         40
 #   free functions                             27
 #   inherent methods                           12
 #   struct fields                               2
@@ -21,11 +21,11 @@
 #   auto-trait-complete types                  11
 #
 # per-module pub lines:
-#   (root)                           63
+#   (root)                           65
 #   feature                         136
 #   versioning                        9
 
-## items (208 lines)
+## items (210 lines)
 
 pub mod zenanalyze
 pub mod feature
@@ -160,9 +160,11 @@ pub const fn feature::AnalysisQuery::config_hash(&self) -> u64
 pub const fn feature::AnalysisQuery::diffuse_white_clip(&self) -> bool
 pub const fn feature::AnalysisQuery::features(&self) -> feature::FeatureSet
 pub const fn feature::AnalysisQuery::linear_light(&self) -> bool
+pub const fn feature::AnalysisQuery::matte(&self) -> core::option::Option<zenpixels::color::Color>
 pub const fn feature::AnalysisQuery::new(feature::FeatureSet) -> Self
 pub const fn feature::AnalysisQuery::with_diffuse_white_clip(self, bool) -> Self
 pub const fn feature::AnalysisQuery::with_linear_light(self, bool) -> Self
+pub const fn feature::AnalysisQuery::with_matte(self, core::option::Option<zenpixels::color::Color>) -> Self
 pub struct feature::AnalysisResults
 pub fn feature::AnalysisResults::from_packed(&[(u16, f32)]) -> core::result::Result<Self, feature::PackError>
 pub const fn feature::AnalysisResults::geometry(&self) -> feature::ImageGeometry

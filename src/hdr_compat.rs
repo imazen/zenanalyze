@@ -562,6 +562,7 @@ pub(crate) struct LinearAnalysisConverter {
     colors: Option<StoredColors>,
     matrix: Option<gamut::GamutMatrix>,
     after: Option<LegacyEotf>,
+    is_linear_input: bool,
     scratch_bytes: Vec<u8>,
     scratch_f32: Vec<f32>,
 }
@@ -671,9 +672,15 @@ impl LinearAnalysisConverter {
             colors,
             matrix,
             after,
+            is_linear_input: effective_tf == Transfer::Linear,
             scratch_bytes,
             scratch_f32,
         })
+    }
+
+    #[inline]
+    pub(crate) fn is_linear_input(&self) -> bool {
+        self.is_linear_input
     }
 
     pub(crate) fn convert_row(&mut self, from: &[u8], to: &mut [u8], width: u32) {

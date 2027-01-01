@@ -390,7 +390,17 @@ features_table! {
     PaletteDensity = 12 : f32 => palette_density,
 
     // ---------------- Tier 2: per-channel per-axis chroma ------------
-    /// `f32`. Cb horizontal gradient energy / 1e5.
+    /// `f32`. Cb horizontal second-difference chroma energy ÷ 1e5.
+    ///
+    /// Together with [`Self::CbVertSharpness`], [`Self::CrHorizSharpness`],
+    /// and [`Self::CrVertSharpness`], this is the SIMD, symmetry-repaired
+    /// (no `Cr < 0` damping), resolution-normalized chroma-sharpness signal
+    /// derived from `evalchroma`'s 3×3 gradient kernel. Pair with
+    /// [`AnalysisQuery::with_matte`] for alpha-bearing inputs; callers can
+    /// derive directional subsampling directly from the horizontal mean
+    /// `0.5 * (cb_h + cr_h)` and vertical mean `0.5 * (cb_v + cr_v)` (or
+    /// pass a 5-feature `zenanalyze-api` offer to a codec router such as
+    /// `zenjpeg::encoder::ChromaSubsampling::from_offer`).
     CbHorizSharpness = 13 : f32 => cb_horiz_sharpness,
     /// `f32`. Cb vertical gradient energy / 1e5.
     CbVertSharpness = 14 : f32 => cb_vert_sharpness,
@@ -1967,6 +1977,7 @@ pub struct AnalysisQuery {
     features: FeatureSet,
     linear_light: bool,
     diffuse_white_clip: bool,
+    matte: Option<zenpixels::Color>,
 }
 
 impl AnalysisQuery {
@@ -1979,6 +1990,7 @@ impl AnalysisQuery {
             features,
             linear_light: false,
             diffuse_white_clip: false,
+            matte: None,
         }
     }
 
@@ -2033,6 +2045,27 @@ impl AnalysisQuery {
         self.diffuse_white_clip
     }
 
+    /// Composite meaningful source alpha (`Straight` or `Premultiplied`,
+    /// unless proven opaque via `SampleClaims`) onto `matte` row-by-row via
+    /// `zenpixels-convert` (`AlphaPolicy::CompositeOnto`) before running the
+    /// RGB content tiers (Tier 1/2/3, Palette, XYB, grayscale).
+    ///
+    /// Source-direct alpha features (`AlphaPresent`, `AlphaUsedFraction`,
+    /// `AlphaBimodalScore`) and `tier_depth` continue to inspect the original
+    /// unmatted source pixels. When `matte` is `None` (default), or when the
+    /// source carries no meaningful alpha, the zero-copy / SIMD strip fast
+    /// paths run unchanged.
+    pub const fn with_matte(mut self, matte: Option<zenpixels::Color>) -> Self {
+        self.matte = matte;
+        self
+    }
+
+    /// The matte color set via [`Self::with_matte`], or `None` when alpha is
+    /// discarded rather than composited.
+    pub const fn matte(&self) -> Option<zenpixels::Color> {
+        self.matte
+    }
+
     /// Opaque digest of the **value-affecting** analysis config, recorded in
     /// an offer's provenance and the model's training metadata. The consumer
     /// checks configuration compatibility separately: contract requests match
@@ -2045,8 +2078,9 @@ impl AnalysisQuery {
     /// proof that its training used the default configuration.
     ///
     /// What's hashed: the caller-settable flags that change a feature's *value*
-    /// for a fixed name — [`linear_light`](Self::linear_light) and
-    /// [`diffuse_white_clip`](Self::diffuse_white_clip). What's **not**: the
+    /// for a fixed name — [`linear_light`](Self::linear_light),
+    /// [`diffuse_white_clip`](Self::diffuse_white_clip), and
+    /// [`matte`](Self::matte). What's **not**: the
     /// [`features`](Self::features) set (that's "which features," handled by the
     /// offer's names, not "what value") and the crate-internal sampling budgets
     /// (those are invariants folded into `feature_defs_version`). A flag mixes in
@@ -2057,14 +2091,52 @@ impl AnalysisQuery {
     #[must_use]
     pub const fn config_hash(&self) -> u64 {
         // FNV-1a over the non-default value-affecting flags.
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
         let mut h: u64 = 0xcbf2_9ce4_8422_2325; // offset basis
         let mut any = false;
         if self.linear_light {
-            h = (h ^ 0x01).wrapping_mul(0x0000_0100_0000_01b3);
+            h = (h ^ 0x01).wrapping_mul(PRIME);
             any = true;
         }
         if self.diffuse_white_clip {
-            h = (h ^ 0x02).wrapping_mul(0x0000_0100_0000_01b3);
+            h = (h ^ 0x02).wrapping_mul(PRIME);
+            any = true;
+        }
+        if let Some(c) = self.matte {
+            h = (h ^ 0x03).wrapping_mul(PRIME);
+            let mut ch = 0;
+            while ch < 3 {
+                // Canonicalize -0.0 to +0.0 so equal matte colors hash identically.
+                let bits = if c.rgb_linear[ch] == 0.0 {
+                    0u32
+                } else {
+                    c.rgb_linear[ch].to_bits()
+                };
+                let bytes = bits.to_le_bytes();
+                let mut i = 0;
+                while i < 4 {
+                    h = (h ^ bytes[i] as u64).wrapping_mul(PRIME);
+                    i += 1;
+                }
+                ch += 1;
+            }
+            let p_tag: u64 = match c.primaries {
+                zenpixels::Primaries::Bt709 => 1,
+                zenpixels::Primaries::Bt470M => 2,
+                zenpixels::Primaries::Bt470Bg => 3,
+                zenpixels::Primaries::Bt601 => 4,
+                zenpixels::Primaries::Smpte240M => 5,
+                zenpixels::Primaries::GenericFilm => 6,
+                zenpixels::Primaries::Bt2020 => 7,
+                zenpixels::Primaries::Xyz => 8,
+                zenpixels::Primaries::DciP3 => 9,
+                zenpixels::Primaries::DisplayP3 => 10,
+                zenpixels::Primaries::Ebu3213 => 11,
+                zenpixels::Primaries::AdobeRgb => 12,
+                zenpixels::Primaries::Unknown => 13,
+                _ => 255,
+            };
+            h = (h ^ p_tag).wrapping_mul(PRIME);
             any = true;
         }
         // future value-affecting flags mix in here (on deviation from default).
