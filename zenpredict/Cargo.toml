@@ -113,7 +113,7 @@ libm = { version = "0.2.16", default-features = false }
 # Disabling defaults avoids std/frame/alloc. Keep safe, checked decoding
 # without allocating inside LZ4. The bake-side crate enables `alloc` and
 # `safe-encode` for its Vec-returning encoder.
-lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-decode", "checked-decode"] }
+lz4_flex = { version = "1.0.1", default-features = false, features = ["safe-decode", "checked-decode"] }
 
 
 [dev-dependencies]

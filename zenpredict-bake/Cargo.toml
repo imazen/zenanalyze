@@ -63,7 +63,7 @@ serde_json = { version = "1.0.154", default-features = false, features = ["alloc
 # built into bake() unconditionally (gated by BakeRequest.compressed),
 # and the append_metadata_utf8 splice decompresses/recompresses
 # compressed bakes. Pure-safe-Rust + no_std on both paths.
-lz4_flex = { version = "0.14.2", default-features = false, features = ["alloc", "safe-encode", "safe-decode", "checked-decode"] }
+lz4_flex = { version = "1.0.1", default-features = false, features = ["alloc", "safe-encode", "safe-decode", "checked-decode"] }
 # Optional: parquet/arrow for the `fit_yeo_johnson` MLE binary.
 # Gated behind the `fit-yj` feature.
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"], optional = true }
