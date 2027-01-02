@@ -257,8 +257,44 @@ impl Default for PixelStats {
     }
 }
 
+/// Per-row accumulator returned from `accumulate_row_simd` (excludes the
+/// 1 KiB `laplacian_histogram` which is only populated by `accumulate_laplacian_row`).
+#[derive(Default)]
+struct RowStats {
+    luma_sum: f64,
+    luma_sq_sum: f64,
+    cb_sum: f64,
+    cb_sq_sum: f64,
+    cr_sum: f64,
+    cr_sq_sum: f64,
+    edge_count: u64,
+    cb_grad_sum: f64,
+    cr_grad_sum: f64,
+    chroma_grad_count: u64,
+    rg_sum: f64,
+    rg_sq_sum: f64,
+    yb_sum: f64,
+    yb_sq_sum: f64,
+    skin_count: u64,
+    edge_grad_sum: f64,
+    edge_grad_sq_sum: f64,
+    edge_grad_count: u64,
+    y_cb_sum: f64,
+    y_cr_sum: f64,
+    cov_cb_sum: f64,
+    cov_cb_sq_sum: f64,
+    cov_cr_sum: f64,
+    cov_cr_sq_sum: f64,
+    orient_sum_0: f64,
+    orient_sum_45: f64,
+    orient_sum_90: f64,
+    orient_sum_135: f64,
+    orient_count: u64,
+}
+
 impl PixelStats {
-    fn merge(&mut self, o: &PixelStats) {
+    #[inline(always)]
+    fn merge_row(&mut self, o: &RowStats) {
         self.luma_sum += o.luma_sum;
         self.luma_sq_sum += o.luma_sq_sum;
         self.cb_sum += o.cb_sum;
@@ -273,12 +309,6 @@ impl PixelStats {
         self.rg_sq_sum += o.rg_sq_sum;
         self.yb_sum += o.yb_sum;
         self.yb_sq_sum += o.yb_sq_sum;
-        self.laplacian_sum += o.laplacian_sum;
-        self.laplacian_sq_sum += o.laplacian_sq_sum;
-        self.laplacian_count += o.laplacian_count;
-        for i in 0..256 {
-            self.laplacian_histogram[i] += o.laplacian_histogram[i];
-        }
         self.skin_count += o.skin_count;
         self.edge_grad_sum += o.edge_grad_sum;
         self.edge_grad_sq_sum += o.edge_grad_sq_sum;
@@ -564,6 +594,38 @@ pub(crate) fn extract_tier1_into_dispatch<R: ChunkInput>(
         stripe_idx += stripe_step;
     }
 
+    reduce_tier1_stats(
+        out,
+        w,
+        h,
+        sampled_pixels,
+        sampled_interior,
+        total_blocks,
+        uniform_blocks,
+        flat_color_blocks,
+        block_var_max,
+        block_var_sum,
+        dispatch.wants_full_kernel,
+        &stats,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn reduce_tier1_stats(
+    out: &mut RawAnalysis,
+    w: usize,
+    h: usize,
+    sampled_pixels: u64,
+    sampled_interior: u64,
+    total_blocks: u32,
+    uniform_blocks: u32,
+    flat_color_blocks: u32,
+    block_var_max: f32,
+    block_var_sum: f64,
+    wants_full_kernel: bool,
+    stats: &PixelStats,
+) {
     // ---------- Reduce ----------
     let n = sampled_pixels as f64;
     if n < 1.0 {
@@ -827,7 +889,7 @@ pub(crate) fn extract_tier1_into_dispatch<R: ChunkInput>(
     // the right fallback for the picker — "no exploitable chroma-luma
     // signal".
     {
-        if n >= 2.0 && dispatch.wants_full_kernel {
+        if n >= 2.0 && wants_full_kernel {
             let lc = stats.luma_sum;
             let lsq = stats.luma_sq_sum;
             let l_var_term = (n * lsq - lc * lc).max(0.0);
@@ -872,7 +934,7 @@ pub(crate) fn extract_tier1_into_dispatch<R: ChunkInput>(
     // degenerate "min = 0" case on perfectly axis-aligned synthetic
     // patterns (horizontal stripes have G_90 ≫ 0 but G_0 ≈ 0).
     {
-        out.orientation_energy_ratio = if stats.orient_count > 0 && dispatch.wants_full_kernel {
+        out.orientation_energy_ratio = if stats.orient_count > 0 && wants_full_kernel {
             let s0 = stats.orient_sum_0;
             let s45 = stats.orient_sum_45;
             let s90 = stats.orient_sum_90;
@@ -973,21 +1035,18 @@ fn accumulate_row_dispatch<R: ChunkInput>(
     let kr = weights.kr;
     let kg = weights.kg;
     let kb = weights.kb;
-    // 8-arm dispatch on (BT601, FULL, SKIN). BT601=true const-folds
-    // luma weights to immediate vfmadd operands. FULL=true unlocks
-    // luma stats + Hasler M3 + edge-slope batching. SKIN=true unlocks
-    // BT.601 chroma matrix + Chai-Ngan gate. Splitting SKIN off FULL
-    // is the AVX2-register-pressure relief — `cargo asm` showed the
-    // joint kernel spilled 12 vmovups + rebroadcast 13 constants
-    // because all accumulators were live at once.
-    //
-    // Caller dispatch points:
-    // - zenjpeg ADAPTIVE_FEATURES → `<true, false, false>` (no extras)
-    // - just Variance / Colourfulness / EdgeSlope → `<*, true, false>`
-    // - just SkinToneFraction → `<*, false, true>`
-    // - FeatureSet::SUPPORTED → `<*, true, true>`
+    // On native targets, specialize BT601=true so LLVM folds the BT.601 luma
+    // weights (0.299/0.587/0.114) into .rodata broadcast operands instead of
+    // keeping 3 extra YMM registers live across the register-tight AVX2 loop.
+    // On Wasm32 (virtual register machine), keep BT601=false to halve
+    // monomorphizations with zero spill cost.
+    #[cfg(target_arch = "wasm32")]
+    let is_bt601 = false;
+    #[cfg(not(target_arch = "wasm32"))]
     let is_bt601 = weights.is_bt601_baseline();
+
     let row_stats = match (is_bt601, full, skin) {
+        #[cfg(not(target_arch = "wasm32"))]
         (true, true, true) => incant!(accumulate_row_simd::<true, true, true, R>(
             rgb,
             row_off,
@@ -997,6 +1056,7 @@ fn accumulate_row_dispatch<R: ChunkInput>(
             kg,
             kb
         )),
+        #[cfg(not(target_arch = "wasm32"))]
         (true, true, false) => incant!(accumulate_row_simd::<true, true, false, R>(
             rgb,
             row_off,
@@ -1006,6 +1066,7 @@ fn accumulate_row_dispatch<R: ChunkInput>(
             kg,
             kb
         )),
+        #[cfg(not(target_arch = "wasm32"))]
         (true, false, true) => incant!(accumulate_row_simd::<true, false, true, R>(
             rgb,
             row_off,
@@ -1015,6 +1076,7 @@ fn accumulate_row_dispatch<R: ChunkInput>(
             kg,
             kb
         )),
+        #[cfg(not(target_arch = "wasm32"))]
         (true, false, false) => incant!(accumulate_row_simd::<true, false, false, R>(
             rgb,
             row_off,
@@ -1024,7 +1086,7 @@ fn accumulate_row_dispatch<R: ChunkInput>(
             kg,
             kb
         )),
-        (false, true, true) => incant!(accumulate_row_simd::<false, true, true, R>(
+        (_, true, true) => incant!(accumulate_row_simd::<false, true, true, R>(
             rgb,
             row_off,
             next_row_off,
@@ -1033,7 +1095,7 @@ fn accumulate_row_dispatch<R: ChunkInput>(
             kg,
             kb
         )),
-        (false, true, false) => incant!(accumulate_row_simd::<false, true, false, R>(
+        (_, true, false) => incant!(accumulate_row_simd::<false, true, false, R>(
             rgb,
             row_off,
             next_row_off,
@@ -1042,7 +1104,7 @@ fn accumulate_row_dispatch<R: ChunkInput>(
             kg,
             kb
         )),
-        (false, false, true) => incant!(accumulate_row_simd::<false, false, true, R>(
+        (_, false, true) => incant!(accumulate_row_simd::<false, false, true, R>(
             rgb,
             row_off,
             next_row_off,
@@ -1051,7 +1113,7 @@ fn accumulate_row_dispatch<R: ChunkInput>(
             kg,
             kb
         )),
-        (false, false, false) => incant!(accumulate_row_simd::<false, false, false, R>(
+        (_, false, false) => incant!(accumulate_row_simd::<false, false, false, R>(
             rgb,
             row_off,
             next_row_off,
@@ -1061,7 +1123,7 @@ fn accumulate_row_dispatch<R: ChunkInput>(
             kb
         )),
     };
-    stats.merge(&row_stats);
+    stats.merge_row(&row_stats);
 }
 
 /// Aggregated per-stripe block stats. Returned from the SIMD kernel
@@ -1102,6 +1164,7 @@ fn stripe_block_stats_dispatch<R: ChunkInput>(
 /// Per-block work: 8 SIMD iters of 8 pixels each. Lanes hold f32 R/G/B
 /// values for one block-row. Lane-wise min/max plus lane-summed luma /
 /// luma² accumulators are reduced to scalar at the end of each block.
+#[inline(never)]
 #[magetypes(define(f32x8), v4, v3, neon, wasm128, scalar)]
 fn stripe_block_stats_simd<R: ChunkInput>(
     token: Token,
@@ -1223,7 +1286,156 @@ fn stripe_block_stats_simd<R: ChunkInput>(
 ///
 /// Edge pass: still scalar (per-tier target_feature region from the
 /// `#[magetypes]` macro lets LLVM autovec the simple stencil).
+/// Cold scalar tail for the `<= 7` leftover pixels in a row's stats pass.
+/// Outlined once per `R` instead of duplicated across every `(FULL, SKIN)` and
+/// SIMD-tier instantiation of `accumulate_row_simd`.
+#[cold]
+#[inline(never)]
+fn accumulate_row_stats_tail<R: ChunkInput>(
+    remainder: &[R],
+    kr: f32,
+    kg: f32,
+    kb: f32,
+    full: bool,
+    skin: bool,
+    stats: &mut RowStats,
+) {
+    for px in remainder.chunks_exact(3) {
+        let r = px[0].to_f32();
+        let g = px[1].to_f32();
+        let b = px[2].to_f32();
+        let l = kr * r + kg * g + kb * b;
+        let cb = (b - l) * (1.0 / 255.0);
+        let cr = (r - l) * (1.0 / 255.0);
+        stats.cb_sum += cb as f64;
+        stats.cb_sq_sum += (cb * cb) as f64;
+        stats.cr_sum += cr as f64;
+        stats.cr_sq_sum += (cr * cr) as f64;
+        if full {
+            stats.luma_sum += l as f64;
+            stats.luma_sq_sum += (l * l) as f64;
+            let rg = r - g;
+            let yb = 0.5 * (r + g) - b;
+            stats.rg_sum += rg as f64;
+            stats.rg_sq_sum += (rg * rg) as f64;
+            stats.yb_sum += yb as f64;
+            stats.yb_sq_sum += (yb * yb) as f64;
+            let cov_cb = (kr * (b - r) + kg * (b - g)) * (1.0 / 255.0);
+            let cov_cr = (kg * (r - g) + kb * (r - b)) * (1.0 / 255.0);
+            stats.cov_cb_sum += cov_cb as f64;
+            stats.cov_cb_sq_sum += (cov_cb * cov_cb) as f64;
+            stats.cov_cr_sum += cov_cr as f64;
+            stats.cov_cr_sq_sum += (cov_cr * cov_cr) as f64;
+            stats.y_cb_sum += (l * cov_cb) as f64;
+            stats.y_cr_sum += (l * cov_cr) as f64;
+        }
+        if skin {
+            let cb_u8 = -0.168736 * r - 0.331264 * g + 0.500 * b + 128.0;
+            let cr_u8 = 0.500 * r - 0.418688 * g - 0.081312 * b + 128.0;
+            let in_skin = (40.0..=240.0).contains(&l)
+                && (77.0..=127.0).contains(&cb_u8)
+                && (133.0..=173.0).contains(&cr_u8);
+            stats.skin_count += in_skin as u64;
+        }
+    }
+}
+
+/// Outlined scalar tail for the `<= 7` leftover edge pixels at the right end of a row.
+///
+/// Returns delta accumulators by value (instead of taking `&mut` pointers to the
+/// caller's loop accumulators) so the SIMD hot loop's 11 accumulators stay in
+/// registers without stack spills. Not marked `#[cold]` because `(width - 1) % 8 != 0`
+/// for every multiple-of-8 image width (so it runs once per row).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_row_edge_tail<R: ChunkInput>(
+    rgb: &[R],
+    row_off: usize,
+    next_row_off: Option<usize>,
+    processed: usize,
+    width: usize,
+    kr: f32,
+    kg: f32,
+    kb: f32,
+    full: bool,
+) -> (u64, f64, f64, u64, f64, f64, u64, f64, f64, f64, f64, u64) {
+    const INV_SQRT2: f32 = 0.707_106_77_f32;
+    let has_next = next_row_off.is_some();
+    let mut edge_count: u64 = 0;
+    let mut cb_grad_sum: f64 = 0.0;
+    let mut cr_grad_sum: f64 = 0.0;
+    let mut chroma_grad_count: u64 = 0;
+    let mut edge_grad_sum: f64 = 0.0;
+    let mut edge_grad_sq_sum: f64 = 0.0;
+    let mut edge_grad_count: u64 = 0;
+    let mut orient_sum_0: f64 = 0.0;
+    let mut orient_sum_45: f64 = 0.0;
+    let mut orient_sum_90: f64 = 0.0;
+    let mut orient_sum_135: f64 = 0.0;
+    let mut orient_count: u64 = 0;
+    for x in processed..width - 1 {
+        let off = row_off + x * 3;
+        let cr_ = rgb[off].to_f32();
+        let cg_ = rgb[off + 1].to_f32();
+        let cb_ = rgb[off + 2].to_f32();
+        let l = kr * cr_ + kg * cg_ + kb * cb_;
+        let roff = row_off + (x + 1) * 3;
+        let rr_ = rgb[roff].to_f32();
+        let rg_ = rgb[roff + 1].to_f32();
+        let rb_ = rgb[roff + 2].to_f32();
+        let lr = kr * rr_ + kg * rg_ + kb * rb_;
+        let gx = lr - l;
+        let mut grad_sq = gx * gx;
+        let cb_cur = (cb_ - l) / 255.0;
+        let cb_right = (rb_ - lr) / 255.0;
+        let cr_cur = (cr_ - l) / 255.0;
+        let cr_right = (rr_ - lr) / 255.0;
+        cb_grad_sum += (cb_right - cb_cur).abs() as f64;
+        cr_grad_sum += (cr_right - cr_cur).abs() as f64;
+        chroma_grad_count += 1;
+        let mut gy: f32 = 0.0;
+        if let Some(nr_off) = next_row_off {
+            let doff = nr_off + x * 3;
+            let ld =
+                kr * rgb[doff].to_f32() + kg * rgb[doff + 1].to_f32() + kb * rgb[doff + 2].to_f32();
+            gy = ld - l;
+            grad_sq += gy * gy;
+        }
+        let crossed = grad_sq > EDGE_THRESH_SQ;
+        edge_count += crossed as u64;
+        if full {
+            let mask = crossed as u32 as f32;
+            edge_grad_count += crossed as u64;
+            let g_mag = grad_sq * rsqrt_stable_scalar(grad_sq);
+            edge_grad_sum += (g_mag * mask) as f64;
+            edge_grad_sq_sum += (grad_sq * mask) as f64;
+            if has_next {
+                orient_sum_0 += gx.abs() as f64;
+                orient_sum_90 += gy.abs() as f64;
+                orient_sum_45 += ((gx + gy).abs() * INV_SQRT2) as f64;
+                orient_sum_135 += ((gx - gy).abs() * INV_SQRT2) as f64;
+                orient_count += 1;
+            }
+        }
+    }
+    (
+        edge_count,
+        cb_grad_sum,
+        cr_grad_sum,
+        chroma_grad_count,
+        edge_grad_sum,
+        edge_grad_sq_sum,
+        edge_grad_count,
+        orient_sum_0,
+        orient_sum_45,
+        orient_sum_90,
+        orient_sum_135,
+        orient_count,
+    )
+}
+
 #[allow(clippy::too_many_arguments)] // SIMD kernel — token + slices + strides + accumulators
+#[inline(never)]
 #[magetypes(define(f32x8), v4, v3, neon, wasm128, scalar)]
 fn accumulate_row_simd<const BT601: bool, const FULL: bool, const SKIN: bool, R: ChunkInput>(
     token: Token,
@@ -1234,24 +1446,12 @@ fn accumulate_row_simd<const BT601: bool, const FULL: bool, const SKIN: bool, R:
     kr: f32,
     kg: f32,
     kb: f32,
-) -> PixelStats {
+) -> RowStats {
     // Native candidates regressed throughput. Restrict sharing to Wasm,
     // retaining the qualified fused body for every native tier and Scalar.
     #[cfg(target_arch = "wasm32")]
     if core::any::TypeId::of::<Token>() != core::any::TypeId::of::<archmage::ScalarToken>() {
         return {
-            // Const-fold luma weights for the BT.601 baseline (sRGB / BT.709 /
-            // Unknown sources, the orchestrator hot path). When BT601 is true,
-            // the `if` collapses at compile time and `kr/kg/kb` become
-            // immediate operands of `vfmadd*` everywhere they appear in this
-            // body — no register-loaded splats, three fewer YMM lanes live
-            // through the chunk loop. When BT601 is false (BT.2020, P3,
-            // AdobeRGB), the runtime values pass through unchanged.
-            let (kr, kg, kb) = if BT601 {
-                (0.299_f32, 0.587_f32, 0.114_f32)
-            } else {
-                (kr, kg, kb)
-            };
             // Outer f64 accumulators — only touched during the periodic flush.
             let mut luma_sum: f64 = 0.0;
             let mut luma_sq_sum: f64 = 0.0;
@@ -1476,49 +1676,6 @@ fn accumulate_row_simd<const BT601: bool, const FULL: bool, const SKIN: bool, R:
                 skin_count += skin_count_v.reduce_add() as u64;
             }
 
-            // Scalar tail for ≤7 leftover pixels — same float-domain math as
-            // the SIMD lanes for bit-equal cross-tail consistency on the
-            // skin-tone gate. FULL-only accumulators are gated identically.
-            for px in remainder.chunks_exact(3) {
-                let r = px[0].to_f32();
-                let g = px[1].to_f32();
-                let b = px[2].to_f32();
-                let l = kr * r + kg * g + kb * b;
-                let cb = (b - l) * (1.0 / 255.0);
-                let cr = (r - l) * (1.0 / 255.0);
-                cb_sum += cb as f64;
-                cb_sq_sum += (cb * cb) as f64;
-                cr_sum += cr as f64;
-                cr_sq_sum += (cr * cr) as f64;
-                if FULL {
-                    luma_sum += l as f64;
-                    luma_sq_sum += (l * l) as f64;
-                    let rg = r - g;
-                    let yb = 0.5 * (r + g) - b;
-                    rg_sum += rg as f64;
-                    rg_sq_sum += (rg * rg) as f64;
-                    yb_sum += yb as f64;
-                    yb_sq_sum += (yb * yb) as f64;
-                    let cov_cb = (kr * (b - r) + kg * (b - g)) * (1.0 / 255.0);
-                    let cov_cr = (kg * (r - g) + kb * (r - b)) * (1.0 / 255.0);
-                    cov_cb_sum += cov_cb as f64;
-                    cov_cb_sq_sum += (cov_cb * cov_cb) as f64;
-                    cov_cr_sum += cov_cr as f64;
-                    cov_cr_sq_sum += (cov_cr * cov_cr) as f64;
-                    y_cb_sum += (l * cov_cb) as f64;
-                    y_cr_sum += (l * cov_cr) as f64;
-                }
-                if SKIN {
-                    // BT.601 chroma in u8 representation for the skin gate.
-                    let cb_u8 = -0.168736 * r - 0.331264 * g + 0.500 * b + 128.0;
-                    let cr_u8 = 0.500 * r - 0.418688 * g - 0.081312 * b + 128.0;
-                    let in_skin = (40.0..=240.0).contains(&l)
-                        && (77.0..=127.0).contains(&cb_u8)
-                        && (133.0..=173.0).contains(&cr_u8);
-                    skin_count += in_skin as u64;
-                }
-            }
-
             let (
                 edge_count,
                 cb_grad_sum,
@@ -1532,7 +1689,7 @@ fn accumulate_row_simd<const BT601: bool, const FULL: bool, const SKIN: bool, R:
                 orient_sum_90,
                 orient_sum_135,
                 orient_count,
-            ) = incant!(wasm_row_edges::accumulate_edges_simd::<BT601, FULL, R>(
+            ) = incant!(wasm_row_edges::accumulate_edges_simd::<FULL, R>(
                 rgb,
                 row_off,
                 next_row_off,
@@ -1542,7 +1699,7 @@ fn accumulate_row_simd<const BT601: bool, const FULL: bool, const SKIN: bool, R:
                 kb
             ));
 
-            PixelStats {
+            let mut out_stats = RowStats {
                 luma_sum,
                 luma_sq_sum,
                 cb_sum,
@@ -1572,29 +1729,20 @@ fn accumulate_row_simd<const BT601: bool, const FULL: bool, const SKIN: bool, R:
                 orient_sum_90,
                 orient_sum_135,
                 orient_count,
-                // Laplacian fields are populated by `accumulate_laplacian_row`
-                // below — accumulate_row only sees a 2-row window so it can't
-                // compute a 4-neighbour Laplacian.
-                laplacian_sum: 0.0,
-                laplacian_sq_sum: 0.0,
-                laplacian_count: 0,
-                laplacian_histogram: [0u32; 256],
+            };
+            if !remainder.is_empty() {
+                accumulate_row_stats_tail(remainder, kr, kg, kb, FULL, SKIN, &mut out_stats);
             }
+            out_stats
         };
     }
 
-    // Const-fold luma weights for the BT.601 baseline (sRGB / BT.709 /
-    // Unknown sources, the orchestrator hot path). When BT601 is true,
-    // the `if` collapses at compile time and `kr/kg/kb` become
-    // immediate operands of `vfmadd*` everywhere they appear in this
-    // body — no register-loaded splats, three fewer YMM lanes live
-    // through the chunk loop. When BT601 is false (BT.2020, P3,
-    // AdobeRGB), the runtime values pass through unchanged.
     let (kr, kg, kb) = if BT601 {
         (0.299_f32, 0.587_f32, 0.114_f32)
     } else {
         (kr, kg, kb)
     };
+
     // Outer f64 accumulators — only touched during the periodic flush.
     let mut luma_sum: f64 = 0.0;
     let mut luma_sq_sum: f64 = 0.0;
@@ -1826,49 +1974,6 @@ fn accumulate_row_simd<const BT601: bool, const FULL: bool, const SKIN: bool, R:
         skin_count += skin_count_v.reduce_add() as u64;
     }
 
-    // Scalar tail for ≤7 leftover pixels — same float-domain math as
-    // the SIMD lanes for bit-equal cross-tail consistency on the
-    // skin-tone gate. FULL-only accumulators are gated identically.
-    for px in remainder.chunks_exact(3) {
-        let r = px[0].to_f32();
-        let g = px[1].to_f32();
-        let b = px[2].to_f32();
-        let l = kr * r + kg * g + kb * b;
-        let cb = (b - l) * (1.0 / 255.0);
-        let cr = (r - l) * (1.0 / 255.0);
-        cb_sum += cb as f64;
-        cb_sq_sum += (cb * cb) as f64;
-        cr_sum += cr as f64;
-        cr_sq_sum += (cr * cr) as f64;
-        if FULL {
-            luma_sum += l as f64;
-            luma_sq_sum += (l * l) as f64;
-            let rg = r - g;
-            let yb = 0.5 * (r + g) - b;
-            rg_sum += rg as f64;
-            rg_sq_sum += (rg * rg) as f64;
-            yb_sum += yb as f64;
-            yb_sq_sum += (yb * yb) as f64;
-            let cov_cb = (kr * (b - r) + kg * (b - g)) * (1.0 / 255.0);
-            let cov_cr = (kg * (r - g) + kb * (r - b)) * (1.0 / 255.0);
-            cov_cb_sum += cov_cb as f64;
-            cov_cb_sq_sum += (cov_cb * cov_cb) as f64;
-            cov_cr_sum += cov_cr as f64;
-            cov_cr_sq_sum += (cov_cr * cov_cr) as f64;
-            y_cb_sum += (l * cov_cb) as f64;
-            y_cr_sum += (l * cov_cr) as f64;
-        }
-        if SKIN {
-            // BT.601 chroma in u8 representation for the skin gate.
-            let cb_u8 = -0.168736 * r - 0.331264 * g + 0.500 * b + 128.0;
-            let cr_u8 = 0.500 * r - 0.418688 * g - 0.081312 * b + 128.0;
-            let in_skin = (40.0..=240.0).contains(&l)
-                && (77.0..=127.0).contains(&cb_u8)
-                && (133.0..=173.0).contains(&cr_u8);
-            skin_count += in_skin as u64;
-        }
-    }
-
     // ---- Edges + chroma gradients: 8-pixel chunks with right & down neighbors ----
     let has_next = next_row.is_some();
     let nr = next_row.unwrap_or(row);
@@ -1991,71 +2096,35 @@ fn accumulate_row_simd<const BT601: bool, const FULL: bool, const SKIN: bool, R:
             }
         }
 
-        // Scalar tail for the remaining 0..7 edge pixels.
-        //
-        // Accumulates the **same** four reductions as the SIMD edge
-        // loop above (luma edge_count + cb/cr gradient sums + count).
-        // Earlier revisions only updated `edge_count` here, silently
-        // dropping the rightmost 1–7 column positions per row from
-        // the chroma sharpness signal — a measurable undercount on
-        // small or non-multiple-of-8 widths.
         let processed = (width - 1) / 8 * 8;
-        for x in processed..width - 1 {
-            let off = row_off + x * 3;
-            let cr_ = rgb[off].to_f32();
-            let cg_ = rgb[off + 1].to_f32();
-            let cb_ = rgb[off + 2].to_f32();
-            let l = kr * cr_ + kg * cg_ + kb * cb_;
-            let roff = row_off + (x + 1) * 3;
-            let rr_ = rgb[roff].to_f32();
-            let rg_ = rgb[roff + 1].to_f32();
-            let rb_ = rgb[roff + 2].to_f32();
-            let lr = kr * rr_ + kg * rg_ + kb * rb_;
-            let gx = lr - l;
-            let mut grad_sq = gx * gx;
-            // Chroma gradients (matched against the SIMD edge loop's
-            // same definitions: Cb = (B−Y)/255, Cr = (R−Y)/255).
-            let cb_cur = (cb_ - l) / 255.0;
-            let cb_right = (rb_ - lr) / 255.0;
-            let cr_cur = (cr_ - l) / 255.0;
-            let cr_right = (rr_ - lr) / 255.0;
-            let cb_g = (cb_right - cb_cur).abs() as f64;
-            let cr_g = (cr_right - cr_cur).abs() as f64;
-            cb_grad_sum += cb_g;
-            cr_grad_sum += cr_g;
-            chroma_grad_count += 1;
-            let mut gy: f32 = 0.0;
-            if has_next {
-                let doff = next_row_off.unwrap() + x * 3;
-                let ld = kr * rgb[doff].to_f32()
-                    + kg * rgb[doff + 1].to_f32()
-                    + kb * rgb[doff + 2].to_f32();
-                gy = ld - l;
-                grad_sq += gy * gy;
-            }
-            let crossed = grad_sq > EDGE_THRESH_SQ;
-            edge_count += crossed as u64;
-            if FULL {
-                let mask = crossed as u32 as f32;
-                edge_grad_count += crossed as u64;
-                // `rsqrt_stable_scalar` (not exact `sqrt`) so the tail's edge
-                // pixels match the SIMD body's magnitude bit-for-bit — no
-                // SIMD-vs-tail seam.
-                let g_mag = grad_sq * rsqrt_stable_scalar(grad_sq);
-                edge_grad_sum += (g_mag * mask) as f64;
-                edge_grad_sq_sum += (grad_sq * mask) as f64;
-                if has_next {
-                    orient_sum_0 += gx.abs() as f64;
-                    orient_sum_90 += gy.abs() as f64;
-                    orient_sum_45 += ((gx + gy).abs() * INV_SQRT2) as f64;
-                    orient_sum_135 += ((gx - gy).abs() * INV_SQRT2) as f64;
-                    orient_count += 1;
-                }
-            }
+        if processed < width - 1 {
+            let tail = accumulate_row_edge_tail(
+                rgb,
+                row_off,
+                next_row_off,
+                processed,
+                width,
+                kr,
+                kg,
+                kb,
+                FULL,
+            );
+            edge_count += tail.0;
+            cb_grad_sum += tail.1;
+            cr_grad_sum += tail.2;
+            chroma_grad_count += tail.3;
+            edge_grad_sum += tail.4;
+            edge_grad_sq_sum += tail.5;
+            edge_grad_count += tail.6;
+            orient_sum_0 += tail.7;
+            orient_sum_45 += tail.8;
+            orient_sum_90 += tail.9;
+            orient_sum_135 += tail.10;
+            orient_count += tail.11;
         }
     }
 
-    PixelStats {
+    let mut out_stats = RowStats {
         luma_sum,
         luma_sq_sum,
         cb_sum,
@@ -2085,14 +2154,11 @@ fn accumulate_row_simd<const BT601: bool, const FULL: bool, const SKIN: bool, R:
         orient_sum_90,
         orient_sum_135,
         orient_count,
-        // Laplacian fields are populated by `accumulate_laplacian_row`
-        // below — accumulate_row only sees a 2-row window so it can't
-        // compute a 4-neighbour Laplacian.
-        laplacian_sum: 0.0,
-        laplacian_sq_sum: 0.0,
-        laplacian_count: 0,
-        laplacian_histogram: [0u32; 256],
+    };
+    if !remainder.is_empty() {
+        accumulate_row_stats_tail(remainder, kr, kg, kb, FULL, SKIN, &mut out_stats);
     }
+    out_stats
 }
 
 // Wasm-only code-size sharing; the native kernels above remain fused.
@@ -2227,67 +2293,31 @@ macro_rules! row_edges {
                 }
             }
 
-            // Scalar tail for the remaining 0..7 edge pixels.
-            //
-            // Accumulates the **same** four reductions as the SIMD edge
-            // loop above (luma edge_count + cb/cr gradient sums + count).
-            // Earlier revisions only updated `edge_count` here, silently
-            // dropping the rightmost 1–7 column positions per row from
-            // the chroma sharpness signal — a measurable undercount on
-            // small or non-multiple-of-8 widths.
             let processed = ($width - 1) / 8 * 8;
-            for x in processed..$width - 1 {
-                let off = $row_off + x * 3;
-                let cr_ = $rgb[off].to_f32();
-                let cg_ = $rgb[off + 1].to_f32();
-                let cb_ = $rgb[off + 2].to_f32();
-                let l = $kr * cr_ + $kg * cg_ + $kb * cb_;
-                let roff = $row_off + (x + 1) * 3;
-                let rr_ = $rgb[roff].to_f32();
-                let rg_ = $rgb[roff + 1].to_f32();
-                let rb_ = $rgb[roff + 2].to_f32();
-                let lr = $kr * rr_ + $kg * rg_ + $kb * rb_;
-                let gx = lr - l;
-                let mut grad_sq = gx * gx;
-                // Chroma gradients (matched against the SIMD edge loop's
-                // same definitions: Cb = (B−Y)/255, Cr = ($R−Y)/255).
-                let cb_cur = (cb_ - l) / 255.0;
-                let cb_right = (rb_ - lr) / 255.0;
-                let cr_cur = (cr_ - l) / 255.0;
-                let cr_right = (rr_ - lr) / 255.0;
-                let cb_g = (cb_right - cb_cur).abs() as f64;
-                let cr_g = (cr_right - cr_cur).abs() as f64;
-                cb_grad_sum += cb_g;
-                cr_grad_sum += cr_g;
-                chroma_grad_count += 1;
-                let mut gy: f32 = 0.0;
-                if has_next {
-                    let doff = $next_row_off.unwrap() + x * 3;
-                    let ld = $kr * $rgb[doff].to_f32()
-                        + $kg * $rgb[doff + 1].to_f32()
-                        + $kb * $rgb[doff + 2].to_f32();
-                    gy = ld - l;
-                    grad_sq += gy * gy;
-                }
-                let crossed = grad_sq > EDGE_THRESH_SQ;
-                edge_count += crossed as u64;
-                if $FULL {
-                    let mask = crossed as u32 as f32;
-                    edge_grad_count += crossed as u64;
-                    // `rsqrt_stable_scalar` (not exact `sqrt`) so the tail's edge
-                    // pixels match the SIMD body's magnitude bit-for-bit — no
-                    // SIMD-vs-tail seam.
-                    let g_mag = grad_sq * rsqrt_stable_scalar(grad_sq);
-                    edge_grad_sum += (g_mag * mask) as f64;
-                    edge_grad_sq_sum += (grad_sq * mask) as f64;
-                    if has_next {
-                        orient_sum_0 += gx.abs() as f64;
-                        orient_sum_90 += gy.abs() as f64;
-                        orient_sum_45 += ((gx + gy).abs() * INV_SQRT2) as f64;
-                        orient_sum_135 += ((gx - gy).abs() * INV_SQRT2) as f64;
-                        orient_count += 1;
-                    }
-                }
+            if processed < $width - 1 {
+                let tail = accumulate_row_edge_tail(
+                    $rgb,
+                    $row_off,
+                    $next_row_off,
+                    processed,
+                    $width,
+                    $kr,
+                    $kg,
+                    $kb,
+                    $FULL,
+                );
+                edge_count += tail.0;
+                cb_grad_sum += tail.1;
+                cr_grad_sum += tail.2;
+                chroma_grad_count += tail.3;
+                edge_grad_sum += tail.4;
+                edge_grad_sq_sum += tail.5;
+                edge_grad_count += tail.6;
+                orient_sum_0 += tail.7;
+                orient_sum_45 += tail.8;
+                orient_sum_90 += tail.9;
+                orient_sum_135 += tail.10;
+                orient_count += tail.11;
             }
         }
 
@@ -2315,8 +2345,9 @@ mod wasm_row_edges {
     /// Shared SIMD edge kernel: no SKIN specialization. `incant!` in the token
     /// body selects the matching tier; scalar keeps the inlined row_edges! path.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     #[magetypes(define(f32x8), wasm128, scalar)]
-    pub(super) fn accumulate_edges_simd<const BT601: bool, const FULL: bool, R: ChunkInput>(
+    pub(super) fn accumulate_edges_simd<const FULL: bool, R: ChunkInput>(
         token: Token,
         rgb: &[R],
         row_off: usize,
@@ -2326,11 +2357,6 @@ mod wasm_row_edges {
         kg: f32,
         kb: f32,
     ) -> RowEdges {
-        let (kr, kg, kb) = if BT601 {
-            (0.299_f32, 0.587_f32, 0.114_f32)
-        } else {
-            (kr, kg, kb)
-        };
         row_edges!(
             f32x8,
             R,
@@ -2355,8 +2381,9 @@ mod wasm_row_edges {
 /// shifted-neighbour loads are aligned and pure mul/add — LLVM emits
 /// the FMA chain directly.
 #[allow(clippy::too_many_arguments)] // SIMD kernel — token + 3 row slices + dims + scratch + accumulators
+#[inline(never)]
 #[magetypes(define(f32x8), v4, v3, neon, wasm128, scalar)]
-fn accumulate_laplacian_simd<const BT601: bool, R: ChunkInput>(
+fn accumulate_laplacian_simd<R: ChunkInput>(
     token: Token,
     prev_row: &[R],
     cur_row: &[R],
@@ -2374,11 +2401,6 @@ fn accumulate_laplacian_simd<const BT601: bool, R: ChunkInput>(
     next_l: &mut [f32],
     histogram: &mut [u32; 256],
 ) -> (f64, f64, u64) {
-    let (kr, kg, kb) = if BT601 {
-        (0.299_f32, 0.587_f32, 0.114_f32)
-    } else {
-        (kr, kg, kb)
-    };
     if width < 3 {
         return (0.0, 0.0, 0);
     }
@@ -2476,35 +2498,19 @@ fn accumulate_laplacian_dispatch<R: ChunkInput>(
     let kr = weights.kr;
     let kg = weights.kg;
     let kb = weights.kb;
-    let (s, sq, n) = if weights.is_bt601_baseline() {
-        incant!(accumulate_laplacian_simd::<true, R>(
-            prev_row,
-            cur_row,
-            next_row,
-            width,
-            kr,
-            kg,
-            kb,
-            prev_l,
-            cur_l,
-            next_l,
-            &mut stats.laplacian_histogram
-        ))
-    } else {
-        incant!(accumulate_laplacian_simd::<false, R>(
-            prev_row,
-            cur_row,
-            next_row,
-            width,
-            kr,
-            kg,
-            kb,
-            prev_l,
-            cur_l,
-            next_l,
-            &mut stats.laplacian_histogram
-        ))
-    };
+    let (s, sq, n) = incant!(accumulate_laplacian_simd::<R>(
+        prev_row,
+        cur_row,
+        next_row,
+        width,
+        kr,
+        kg,
+        kb,
+        prev_l,
+        cur_l,
+        next_l,
+        &mut stats.laplacian_histogram
+    ));
     stats.laplacian_sum += s;
     stats.laplacian_sq_sum += sq;
     stats.laplacian_count += n;

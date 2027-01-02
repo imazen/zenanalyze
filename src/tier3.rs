@@ -442,6 +442,7 @@ fn block_signature_dhash(pixels: &[[f32; 8]; 8]) -> u32 {
 /// pixels[r][0]` for r in 0..7 (7 bits, padding to 63 — bit 63 is
 /// always 0). Folded to u32 by XORing high and low halves of the 64
 /// bits.
+#[inline(never)]
 #[magetypes(define(f32x8), v4, v3, neon, wasm128, scalar)]
 fn block_signature_dhash_simd(_token: Token, pixels: &[[f32; 8]; 8]) -> u32 {
     // Horizontal diffs: 8 rows × 7 diffs = 56 bits. The fixed-array
@@ -531,6 +532,7 @@ fn quant_survival(coeffs: &[[f32; 8]; 8], qtable: &[f32; 64]) -> f32 {
 /// aren't exactly at the half-quant boundary (where round-to-even
 /// vs round-to-nearest-half-up could disagree — but those values
 /// are a measure-zero set on real DCT outputs).
+#[inline(never)]
 #[magetypes(define(f32x8), v4, v3, neon, wasm128, scalar)]
 fn quant_survival_simd(token: Token, coeffs: &[[f32; 8]; 8], qtable: &[f32; 64]) -> f32 {
     let half = f32x8::splat_t(token, 0.5);
@@ -897,23 +899,16 @@ const DCT_COEF_T: [[f32; 8]; 8] = {
 /// Pulls 8 rows at a time (one block-row's worth) and samples the
 /// `bx` columns selected by `block_idx % stride`. Keeps memory at
 /// 8 × width × 3 bytes regardless of image size.
-fn dct_stats<R: ChunkInput>(stream: &mut RowStream<'_>, max_blocks: usize) -> Tier3DctStats {
-    let width = stream.width() as usize;
-    let height = stream.height() as usize;
-    if width < 8 || height < 8 {
-        return Tier3DctStats {
+impl Tier3DctStats {
+    #[inline(never)]
+    fn empty_small() -> Self {
+        Self {
             high_freq_ratio: 0.0,
             compressibility_y: 0.0,
             compressibility_uv: 0.0,
             patch_fraction: 0.0,
             aq_map_mean: 0.0,
             aq_map_std: 0.0,
-            // #49: with zero sampled blocks the percentile / windowed
-            // features are UNDEFINED — emit NaN (which `into_results`
-            // drops to `None`) so a too-small input reports them honestly
-            // rather than as a misleading 0.0. `analyze_features` recovers
-            // them by mirror-tiling. The non-percentile means below stay
-            // 0.0 (their value over zero blocks).
             aq_map_p1: f32::NAN,
             aq_map_p5: f32::NAN,
             aq_map_p10: f32::NAN,
@@ -953,13 +948,466 @@ fn dct_stats<R: ChunkInput>(stream: &mut RowStream<'_>, max_blocks: usize) -> Ti
             info_weight_mean: 0.0,
             info_weight_p90: f32::NAN,
             spectral_slope_y: 0.0,
-        };
+        }
     }
-    // Per-primaries luma weights — used in the per-block fixed-point
-    // YCbCr build below. Wide-gamut u8 sources go through the DCT
-    // pipeline with the right matrix for their primaries; sRGB /
-    // BT.709 keeps the BT.601 baseline (66/129/25) so trained
-    // thresholds still apply.
+}
+
+/// Non-generic accumulator for the Tier-3 per-block DCT statistics and final
+/// quantile reduction. Keeps the ~500 lines of DCT scoring, sorting, and
+/// percentile math compiled once instead of duplicated across `u8` and `f32`.
+struct DctAccum {
+    low_energy: f64,
+    high_energy: f64,
+    blocks_sampled: u32,
+    alpha_y_sum: u64,
+    alpha_uv_sum: u64,
+    block_acs: Vec<f32>,
+    block_low_y: Vec<f32>,
+    block_low_cb: Vec<f32>,
+    block_low_cr: Vec<f32>,
+    gradient_blocks: u32,
+    gradient_smooth_sum: f32,
+    signatures: Vec<u32>,
+    signatures_fast: Vec<u32>,
+    quant_y_sum: f64,
+    quant_uv_sum: f64,
+    quant_y_blocks: Vec<f32>,
+    quant_uv_blocks: Vec<f32>,
+    info_weight_blocks: Vec<f32>,
+    spectral_slope_sum: f64,
+    spectral_slope_count: u32,
+}
+
+impl DctAccum {
+    #[inline(never)]
+    fn new(max_blocks: usize) -> Self {
+        Self {
+            low_energy: 0.0,
+            high_energy: 0.0,
+            blocks_sampled: 0,
+            alpha_y_sum: 0,
+            alpha_uv_sum: 0,
+            block_acs: Vec::with_capacity(max_blocks.min(4096)),
+            block_low_y: Vec::with_capacity(max_blocks.min(4096)),
+            block_low_cb: Vec::with_capacity(max_blocks.min(4096)),
+            block_low_cr: Vec::with_capacity(max_blocks.min(4096)),
+            gradient_blocks: 0,
+            gradient_smooth_sum: 0.0,
+            signatures: Vec::with_capacity(max_blocks.min(2048)),
+            signatures_fast: Vec::with_capacity(max_blocks.min(2048)),
+            quant_y_sum: 0.0,
+            quant_uv_sum: 0.0,
+            quant_y_blocks: Vec::with_capacity(max_blocks.min(4096)),
+            quant_uv_blocks: Vec::with_capacity(max_blocks.min(4096)),
+            info_weight_blocks: Vec::with_capacity(max_blocks.min(4096)),
+            spectral_slope_sum: 0.0,
+            spectral_slope_count: 0,
+        }
+    }
+
+    #[inline(never)]
+    fn push_block(
+        &mut self,
+        blk_y: &[[f32; 8]; 8],
+        blk_cb: &[[f32; 8]; 8],
+        blk_cr: &[[f32; 8]; 8],
+    ) {
+        let mut coeffs_y = [[0.0f32; 8]; 8];
+        let mut coeffs_cb = [[0.0f32; 8]; 8];
+        let mut coeffs_cr = [[0.0f32; 8]; 8];
+        dct2d_8_three_planes(
+            blk_y,
+            blk_cb,
+            blk_cr,
+            &mut coeffs_y,
+            &mut coeffs_cb,
+            &mut coeffs_cr,
+        );
+
+        self.blocks_sampled += 1;
+        let mut block_ac: f64 = 0.0;
+        let mut block_low_y_ac: f64 = 0.0;
+        for (k, &zz) in RASTER_TO_ZIGZAG.iter().enumerate().skip(1) {
+            let u = k % 8;
+            let v = k / 8;
+            let e = (coeffs_y[v][u] * coeffs_y[v][u]) as f64;
+            block_ac += e;
+            if zz < 16 {
+                self.low_energy += e;
+                block_low_y_ac += e;
+            } else {
+                self.high_energy += e;
+            }
+        }
+        self.block_acs.push(block_ac as f32);
+        self.block_low_y.push(block_low_y_ac as f32);
+
+        if block_ac > 16.0 && block_low_y_ac >= 0.9 * block_ac {
+            self.gradient_blocks += 1;
+        }
+        self.gradient_smooth_sum += (block_low_y_ac / block_ac.max(16.0)) as f32;
+
+        let mut low_cb: f64 = 0.0;
+        let mut low_cr: f64 = 0.0;
+        for (k, &zz) in RASTER_TO_ZIGZAG.iter().enumerate().skip(1) {
+            if zz < 16 {
+                let u = k % 8;
+                let v = k / 8;
+                low_cb += (coeffs_cb[v][u] * coeffs_cb[v][u]) as f64;
+                low_cr += (coeffs_cr[v][u] * coeffs_cr[v][u]) as f64;
+            }
+        }
+        self.block_low_cb.push(low_cb as f32);
+        self.block_low_cr.push(low_cr as f32);
+        self.alpha_y_sum += block_alpha(&coeffs_y, BIN_DIV_LUMA) as u64;
+        let a_cb = block_alpha(&coeffs_cb, BIN_DIV_CHROMA);
+        let a_cr = block_alpha(&coeffs_cr, BIN_DIV_CHROMA);
+        self.alpha_uv_sum += a_cb.max(a_cr) as u64;
+        self.signatures.push(block_signature_dct(&coeffs_y));
+        self.signatures_fast.push(block_signature_dhash(blk_y));
+        let q_y = quant_survival(&coeffs_y, &JPEGLI_QUANT_Y_D2);
+        self.quant_y_sum += q_y as f64;
+        self.quant_y_blocks.push(q_y);
+        let q_cb = quant_survival(&coeffs_cb, &JPEGLI_QUANT_C_D2);
+        let q_cr = quant_survival(&coeffs_cr, &JPEGLI_QUANT_C_D2);
+        let q_uv = q_cb.max(q_cr);
+        self.quant_uv_sum += q_uv as f64;
+        self.quant_uv_blocks.push(q_uv);
+
+        const SIGMA_E_SQ: f32 = 25.0;
+        let mut sum = 0.0f32;
+        let mut sq = 0.0f32;
+        for row in blk_y {
+            for &v in row {
+                sum += v;
+                sq += v * v;
+            }
+        }
+        let n = 64.0f32;
+        let mean = sum / n;
+        let var = (sq / n - mean * mean).max(0.0);
+        self.info_weight_blocks
+            .push((1.0 + var / SIGMA_E_SQ).log2());
+
+        const N_BINS: usize = 5;
+        const COEF_FLOOR: f32 = 1.0;
+        let mut bin_log_prod = [1.0f64; N_BINS];
+        let mut bin_count = [0u32; N_BINS];
+        for (v_idx, row) in coeffs_y.iter().enumerate() {
+            for (u_idx, &c) in row.iter().enumerate() {
+                if u_idx == 0 && v_idx == 0 {
+                    continue;
+                }
+                let mag = c.abs();
+                if mag < COEF_FLOOR {
+                    continue;
+                }
+                let rr = u_idx * u_idx + v_idx * v_idx;
+                let bin = if rr < 4 {
+                    0
+                } else if rr < 9 {
+                    1
+                } else if rr < 21 {
+                    2
+                } else if rr < 36 {
+                    3
+                } else {
+                    4
+                };
+                bin_log_prod[bin] *= mag as f64;
+                bin_count[bin] += 1;
+            }
+        }
+        const BIN_R_CENTRE: [f32; N_BINS] = [1.5, 2.5, 3.75, 5.25, 7.95];
+        let mut sum_x = 0.0f64;
+        let mut sum_y = 0.0f64;
+        let mut sum_xx = 0.0f64;
+        let mut sum_xy = 0.0f64;
+        let mut n_bins = 0u32;
+        for b in 0..N_BINS {
+            if bin_count[b] == 0 {
+                continue;
+            }
+            let x = (BIN_R_CENTRE[b] as f64).ln();
+            let y = bin_log_prod[b].ln() / (bin_count[b] as f64);
+            sum_x += x;
+            sum_y += y;
+            sum_xx += x * x;
+            sum_xy += x * y;
+            n_bins += 1;
+        }
+        if n_bins >= 2 {
+            let n = n_bins as f64;
+            let denom = n * sum_xx - sum_x * sum_x;
+            if denom.abs() > 1.0e-12 {
+                let slope = (n * sum_xy - sum_x * sum_y) / denom;
+                let beta = -slope;
+                if beta.is_finite() {
+                    self.spectral_slope_sum += beta;
+                    self.spectral_slope_count += 1;
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finalize(mut self) -> Tier3DctStats {
+        let low_energy = self.low_energy;
+        let high_energy = self.high_energy;
+        let blocks_sampled = self.blocks_sampled;
+        let alpha_y_sum = self.alpha_y_sum;
+        let alpha_uv_sum = self.alpha_uv_sum;
+        let block_acs = self.block_acs;
+        let mut block_low_y = self.block_low_y;
+        let mut block_low_cb = self.block_low_cb;
+        let mut block_low_cr = self.block_low_cr;
+        let gradient_blocks = self.gradient_blocks;
+        let gradient_smooth_sum = self.gradient_smooth_sum;
+        let quant_y_sum = self.quant_y_sum;
+        let quant_uv_sum = self.quant_uv_sum;
+        let mut quant_y_blocks = self.quant_y_blocks;
+        let mut quant_uv_blocks = self.quant_uv_blocks;
+        let info_weight_blocks = self.info_weight_blocks;
+        let spectral_slope_sum = self.spectral_slope_sum;
+        let spectral_slope_count = self.spectral_slope_count;
+
+        let high_freq_ratio = if low_energy < 1e-6 {
+            0.0
+        } else {
+            (high_energy / low_energy) as f32
+        };
+
+        let compressibility_y = if blocks_sampled > 0 {
+            (alpha_y_sum as f64 / blocks_sampled as f64) as f32
+        } else {
+            0.0
+        };
+        let compressibility_uv = if blocks_sampled > 0 {
+            (alpha_uv_sum as f64 / blocks_sampled as f64) as f32
+        } else {
+            0.0
+        };
+
+        fn collision_fraction(sigs: &mut [u32], n: u32) -> f32 {
+            if n <= 1 || sigs.len() <= 1 {
+                return 0.0;
+            }
+            sigs.sort_unstable();
+            let mut matched: u32 = 0;
+            let mut i = 0;
+            while i < sigs.len() {
+                let mut j = i + 1;
+                while j < sigs.len() && sigs[j] == sigs[i] {
+                    j += 1;
+                }
+                let run = (j - i) as u32;
+                if run > 1 {
+                    matched += run;
+                }
+                i = j;
+            }
+            matched as f32 / n as f32
+        }
+        let patch_fraction = collision_fraction(&mut self.signatures, blocks_sampled);
+        let patch_fraction_fast = collision_fraction(&mut self.signatures_fast, blocks_sampled);
+        let quant_survival_y = if blocks_sampled > 0 {
+            (quant_y_sum / blocks_sampled as f64) as f32
+        } else {
+            0.0
+        };
+        let quant_survival_uv = if blocks_sampled > 0 {
+            (quant_uv_sum / blocks_sampled as f64) as f32
+        } else {
+            0.0
+        };
+
+        let sort_f32 = |arr: &mut [f32]| {
+            arr.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+        };
+        let quantile_at = |arr: &[f32], q: f32| -> f32 {
+            if arr.is_empty() {
+                return 0.0;
+            }
+            let idx = ((arr.len() as f32 * q) as usize).min(arr.len() - 1);
+            arr[idx]
+        };
+
+        sort_f32(&mut quant_y_blocks);
+        sort_f32(&mut quant_uv_blocks);
+        let qs_floor_ok = blocks_sampled >= MIN_BLOCKS_FOR_PERCENTILE;
+        let qs_or_nan = |arr: &[f32], q: f32| -> f32 {
+            if qs_floor_ok {
+                quantile_at(arr, q)
+            } else {
+                f32::NAN
+            }
+        };
+        let quant_survival_y_p1 = qs_or_nan(&quant_y_blocks, 0.01);
+        let quant_survival_y_p5 = qs_or_nan(&quant_y_blocks, 0.05);
+        let quant_survival_y_p10 = qs_or_nan(&quant_y_blocks, 0.10);
+        let quant_survival_y_p25 = qs_or_nan(&quant_y_blocks, 0.25);
+        let quant_survival_y_p50 = qs_or_nan(&quant_y_blocks, 0.50);
+        let quant_survival_y_p75 = qs_or_nan(&quant_y_blocks, 0.75);
+        let quant_survival_uv_p10 = qs_or_nan(&quant_uv_blocks, 0.10);
+        let quant_survival_uv_p25 = qs_or_nan(&quant_uv_blocks, 0.25);
+        let quant_survival_uv_p50 = qs_or_nan(&quant_uv_blocks, 0.50);
+        let quant_survival_uv_p75 = qs_or_nan(&quant_uv_blocks, 0.75);
+
+        let (aq_log_sum, aq_log_sq_sum) = log10_sum_and_sq_sum_dispatch(&block_acs);
+        let (aq_map_mean, aq_map_std) = if blocks_sampled > 0 {
+            let n = blocks_sampled as f64;
+            let mean = aq_log_sum / n;
+            let var = (aq_log_sq_sum / n - mean * mean).max(0.0);
+            (mean as f32, var.sqrt() as f32)
+        } else {
+            (0.0, 0.0)
+        };
+        let mut aq_sorted = block_acs;
+        sort_f32(&mut aq_sorted);
+        let log10_at = |arr: &[f32], q: f32| -> f32 {
+            if arr.is_empty() {
+                return 0.0;
+            }
+            let idx = ((arr.len() as f32 * q) as usize).min(arr.len() - 1);
+            let v = arr[idx];
+            if v <= 0.0 {
+                0.0
+            } else {
+                (1.0 + v as f64).log10() as f32
+            }
+        };
+        let aq_floor_ok = blocks_sampled >= MIN_BLOCKS_FOR_PERCENTILE;
+        let aq_or_nan = |q: f32| -> f32 {
+            if aq_floor_ok {
+                log10_at(&aq_sorted, q)
+            } else {
+                f32::NAN
+            }
+        };
+        let aq_map_p1 = aq_or_nan(0.01);
+        let aq_map_p5 = aq_or_nan(0.05);
+        let aq_map_p10 = aq_or_nan(0.10);
+        let aq_map_p50 = aq_or_nan(0.50);
+        let aq_map_p75 = aq_or_nan(0.75);
+        let aq_map_p90 = aq_or_nan(0.90);
+        let aq_map_p95 = aq_or_nan(0.95);
+        let aq_map_p99 = aq_or_nan(0.99);
+
+        sort_f32(&mut block_low_y);
+        sort_f32(&mut block_low_cb);
+        sort_f32(&mut block_low_cr);
+        let nf_scale = |raw: f32| -> f32 { ((raw / 15.0).sqrt() / 32.0).clamp(0.0, 1.0) };
+        let noise_floor_y = nf_scale(quantile_at(&block_low_y, 0.10));
+        let nf_floor_ok = blocks_sampled >= MIN_BLOCKS_FOR_PERCENTILE;
+        let nf_or_nan = |raw: f32| -> f32 { if nf_floor_ok { nf_scale(raw) } else { f32::NAN } };
+        let noise_floor_y_p1 = nf_or_nan(quantile_at(&block_low_y, 0.01));
+        let noise_floor_y_p5 = nf_or_nan(quantile_at(&block_low_y, 0.05));
+        let noise_floor_y_p10 = nf_or_nan(quantile_at(&block_low_y, 0.10));
+        let noise_floor_y_p25 = nf_or_nan(quantile_at(&block_low_y, 0.25));
+        let noise_floor_y_p50 = nf_or_nan(quantile_at(&block_low_y, 0.50));
+        let noise_floor_y_p75 = nf_or_nan(quantile_at(&block_low_y, 0.75));
+        let noise_floor_y_p90 = nf_or_nan(quantile_at(&block_low_y, 0.90));
+        let nf_uv = |q: f32| -> f32 {
+            let cb = nf_scale(quantile_at(&block_low_cb, q));
+            let cr = nf_scale(quantile_at(&block_low_cr, q));
+            cb.max(cr)
+        };
+        let nf_uv_or_nan = |q: f32| -> f32 { if nf_floor_ok { nf_uv(q) } else { f32::NAN } };
+        let noise_floor_uv = nf_uv(0.10);
+        let noise_floor_uv_p25 = nf_uv_or_nan(0.25);
+        let noise_floor_uv_p50 = nf_uv_or_nan(0.50);
+        let noise_floor_uv_p75 = nf_uv_or_nan(0.75);
+        let noise_floor_uv_p90 = nf_uv_or_nan(0.90);
+
+        let gradient_fraction = if blocks_sampled > 0 {
+            gradient_blocks as f32 / blocks_sampled as f32
+        } else {
+            0.0
+        };
+        let gradient_fraction_smooth = if blocks_sampled > 0 {
+            gradient_smooth_sum / blocks_sampled as f32
+        } else {
+            0.0
+        };
+
+        let (info_weight_mean, info_weight_p90) = if info_weight_blocks.is_empty() {
+            (0.0f32, 0.0f32)
+        } else {
+            let n = info_weight_blocks.len() as f32;
+            let sum: f32 = info_weight_blocks.iter().sum();
+            let mean = sum / n;
+            let p90 = if blocks_sampled >= MIN_BLOCKS_FOR_PERCENTILE {
+                let mut sorted = info_weight_blocks;
+                sort_f32(&mut sorted);
+                quantile_at(&sorted, 0.90)
+            } else {
+                f32::NAN
+            };
+            (mean, p90)
+        };
+
+        let spectral_slope_y = if spectral_slope_count > 0 {
+            (spectral_slope_sum / spectral_slope_count as f64) as f32
+        } else {
+            f32::NAN
+        };
+
+        Tier3DctStats {
+            high_freq_ratio,
+            compressibility_y,
+            compressibility_uv,
+            patch_fraction,
+            aq_map_mean,
+            aq_map_std,
+            aq_map_p1,
+            aq_map_p5,
+            aq_map_p10,
+            aq_map_p50,
+            aq_map_p75,
+            aq_map_p90,
+            aq_map_p95,
+            aq_map_p99,
+            noise_floor_y,
+            noise_floor_uv,
+            noise_floor_y_p1,
+            noise_floor_y_p5,
+            noise_floor_y_p10,
+            noise_floor_y_p25,
+            noise_floor_y_p50,
+            noise_floor_y_p75,
+            noise_floor_y_p90,
+            noise_floor_uv_p25,
+            noise_floor_uv_p50,
+            noise_floor_uv_p75,
+            noise_floor_uv_p90,
+            gradient_fraction,
+            gradient_fraction_smooth,
+            patch_fraction_fast,
+            quant_survival_y,
+            quant_survival_uv,
+            quant_survival_y_p1,
+            quant_survival_y_p5,
+            quant_survival_y_p10,
+            quant_survival_y_p25,
+            quant_survival_y_p50,
+            quant_survival_y_p75,
+            quant_survival_uv_p10,
+            quant_survival_uv_p25,
+            quant_survival_uv_p50,
+            quant_survival_uv_p75,
+            info_weight_mean,
+            info_weight_p90,
+            spectral_slope_y,
+        }
+    }
+}
+
+fn dct_stats<R: ChunkInput>(stream: &mut RowStream<'_>, max_blocks: usize) -> Tier3DctStats {
+    let width = stream.width() as usize;
+    let height = stream.height() as usize;
+    if width < 8 || height < 8 {
+        return Tier3DctStats::empty_small();
+    }
     let lw = stream.luma_weights();
     let qr = lw.qr;
     let qg = lw.qg;
@@ -968,121 +1416,15 @@ fn dct_stats<R: ChunkInput>(stream: &mut RowStream<'_>, max_blocks: usize) -> Ti
     let blocks_y = height / 8;
     let total_blocks = blocks_x * blocks_y;
     if total_blocks == 0 {
-        return Tier3DctStats {
-            high_freq_ratio: 0.0,
-            compressibility_y: 0.0,
-            compressibility_uv: 0.0,
-            patch_fraction: 0.0,
-            aq_map_mean: 0.0,
-            aq_map_std: 0.0,
-            // #49: with zero sampled blocks the percentile / windowed
-            // features are UNDEFINED — emit NaN (which `into_results`
-            // drops to `None`) so a too-small input reports them honestly
-            // rather than as a misleading 0.0. `analyze_features` recovers
-            // them by mirror-tiling. The non-percentile means below stay
-            // 0.0 (their value over zero blocks).
-            aq_map_p1: f32::NAN,
-            aq_map_p5: f32::NAN,
-            aq_map_p10: f32::NAN,
-            aq_map_p50: f32::NAN,
-            aq_map_p75: f32::NAN,
-            aq_map_p90: f32::NAN,
-            aq_map_p95: f32::NAN,
-            aq_map_p99: f32::NAN,
-            noise_floor_y: 0.0,
-            noise_floor_uv: 0.0,
-            noise_floor_y_p1: f32::NAN,
-            noise_floor_y_p5: f32::NAN,
-            noise_floor_y_p10: f32::NAN,
-            noise_floor_y_p25: f32::NAN,
-            noise_floor_y_p50: f32::NAN,
-            noise_floor_y_p75: f32::NAN,
-            noise_floor_y_p90: f32::NAN,
-            noise_floor_uv_p25: f32::NAN,
-            noise_floor_uv_p50: f32::NAN,
-            noise_floor_uv_p75: f32::NAN,
-            noise_floor_uv_p90: f32::NAN,
-            gradient_fraction: 0.0,
-            gradient_fraction_smooth: 0.0,
-            patch_fraction_fast: 0.0,
-            quant_survival_y: 0.0,
-            quant_survival_uv: 0.0,
-            quant_survival_y_p1: f32::NAN,
-            quant_survival_y_p5: f32::NAN,
-            quant_survival_y_p10: f32::NAN,
-            quant_survival_y_p25: f32::NAN,
-            quant_survival_y_p50: f32::NAN,
-            quant_survival_y_p75: f32::NAN,
-            quant_survival_uv_p10: f32::NAN,
-            quant_survival_uv_p25: f32::NAN,
-            quant_survival_uv_p50: f32::NAN,
-            quant_survival_uv_p75: f32::NAN,
-            info_weight_mean: 0.0,
-            info_weight_p90: f32::NAN,
-            spectral_slope_y: 0.0,
-        };
+        return Tier3DctStats::empty_small();
     }
     let stride = (total_blocks / max_blocks).max(1);
-
-    let mut low_energy = 0.0f64;
-    let mut high_energy = 0.0f64;
-    let mut blocks_sampled: u32 = 0;
-    let mut alpha_y_sum: u64 = 0;
-    let mut alpha_uv_sum: u64 = 0;
-    // Per-block log-AC-energy for AQ-map mean/std. The log
-    // compresses the heavy right tail (texture blocks vs flat
-    // blocks differ by 4-5 orders of magnitude in raw energy) and
-    // gives a mean / std that lives on a useful 0-7 scale.
-    //
-    // We stage the raw `block_ac` values into a Vec during the main
-    // DCT loop and batch the `log10(1 + ac)` reduction afterwards
-    // via magetypes `log2_lowp` — vectorising 8 lanes per call vs
-    // 8 sequential scalar `f64::ln()` invocations (~50 cycles each).
-    let mut block_acs: Vec<f32> = Vec::with_capacity(max_blocks.min(4096));
-    // Per-block low-AC-energy, retained for noise-floor estimation.
-    // 10th percentile across blocks ≈ noise floor (flattest blocks'
-    // residual AC). 4-byte storage × max_blocks = ~4 KB at default.
-    let mut block_low_y: Vec<f32> = Vec::with_capacity(max_blocks.min(4096));
-    let mut block_low_cb: Vec<f32> = Vec::with_capacity(max_blocks.min(4096));
-    let mut block_low_cr: Vec<f32> = Vec::with_capacity(max_blocks.min(4096));
-    // GradientFraction: count blocks where ≥ 90 % of AC energy lives
-    // in the low-zigzag positions (smooth-content blocks where larger
-    // DCT transforms pay off).
-    let mut gradient_blocks: u32 = 0;
-    let mut gradient_smooth_sum: f32 = 0.0;
-    // Bounded to `max_blocks` (default 256) — small enough that a
-    // sort-and-sweep is faster than a hash map on this CPU.
-    let mut signatures: Vec<u32> = Vec::with_capacity(max_blocks.min(2048));
-    // Experimental fingerprint variants: separate signature buffers so
-    // the same sort-and-sweep collision-counting can be reused for each.
-    let mut signatures_fast: Vec<u32> = Vec::with_capacity(max_blocks.min(2048));
-    // Per-block quant-survival accumulators (mean across blocks) +
-    // per-block buffers for percentile reduction (issue #42 →
-    // distributional features analysis 2026-04-30 → Batch 3).
-    let mut quant_y_sum: f64 = 0.0;
-    let mut quant_uv_sum: f64 = 0.0;
-    let mut quant_y_blocks: Vec<f32> = Vec::with_capacity(max_blocks.min(4096));
-    let mut quant_uv_blocks: Vec<f32> = Vec::with_capacity(max_blocks.min(4096));
-    // HVS info-weight (Wang-Li 2011): per-block
-    // `w = log2(1 + σ²_p / σ²_e)` where σ²_p is the 8×8 luma variance
-    // and σ²_e is a fixed noise reference. The reference 25.0 (≈ σ=5
-    // luma units on the 0-255 scale) matches the `Uniformity` flat-
-    // block threshold — a block at the noise floor reads `w ≈ 1.0`,
-    // a busy block lifts toward `log2(σ²_p/25)`.
-    let mut info_weight_blocks: Vec<f32> = Vec::with_capacity(max_blocks.min(4096));
-    // Spectral-slope β accumulator (Field 1987 1/f^β model): per
-    // sampled block, regress `log|F(r)| = a − β · log r` across 5
-    // radial bins of the AC coefficients. Blocks where < 2 bins are
-    // populated above the energy floor don't contribute. Reduced as
-    // `Σ β / count` at end-of-pass.
-    let mut spectral_slope_sum: f64 = 0.0;
-    let mut spectral_slope_count: u32 = 0;
+    let mut accum = DctAccum::new(max_blocks);
     let row_bytes = width * 3;
     let mut block_buf = vec![R::default(); 8 * row_bytes]; // 8 rows of one block-row
     let mut block_idx = 0usize;
 
     for by in 0..blocks_y {
-        // Determine whether any sampled block lives in this block-row.
         let row_start = by * blocks_x;
         let row_end = row_start + blocks_x;
         let any_sampled = (row_start..row_end).any(|k| k % stride == 0);
@@ -1091,7 +1433,6 @@ fn dct_stats<R: ChunkInput>(stream: &mut RowStream<'_>, max_blocks: usize) -> Ti
             continue;
         }
 
-        // Pull 8 contiguous rows for the block-row.
         for i in 0..8 {
             R::fetch_row(
                 stream,
@@ -1107,11 +1448,6 @@ fn dct_stats<R: ChunkInput>(stream: &mut RowStream<'_>, max_blocks: usize) -> Ti
             }
             block_idx += 1;
 
-            // Extract Y, Cb, Cr per pixel into three 8×8 blocks.
-            // BT.601 integer-quantized luma matches the existing
-            // convention; chroma uses the same scaled-integer form
-            // (Cb = (B − Y) ≈ scaled b−g pattern; Cr = (R − Y)) so the
-            // DCT inputs land in the same dynamic range as luma.
             let mut blk_y = [[0.0f32; 8]; 8];
             let mut blk_cb = [[0.0f32; 8]; 8];
             let mut blk_cr = [[0.0f32; 8]; 8];
@@ -1124,15 +1460,6 @@ fn dct_stats<R: ChunkInput>(stream: &mut RowStream<'_>, max_blocks: usize) -> Ti
                     let g = p[1].to_f32() as i32;
                     let b = p[2].to_f32() as i32;
                     let l_i = (qr * r + qg * g + qb * b + 128) >> 8;
-                    // Cb / Cr keep their BT.601-derived integer
-                    // matrix here. The per-primaries adjustment
-                    // shifts luma; chroma differences (B−Y / R−Y)
-                    // would also drift, but the chroma-DCT
-                    // compressibility / noise-floor signals are
-                    // ratio-based and small per-primaries drift on
-                    // the chroma matrix doesn't materially move
-                    // them. Revisit if a corpus eval shows wide-
-                    // gamut chroma stats reading off vs sRGB.
                     let cb_i = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
                     let cr_i = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
                     blk_y[y][x] = l_i as f32 - 128.0;
@@ -1141,541 +1468,11 @@ fn dct_stats<R: ChunkInput>(stream: &mut RowStream<'_>, max_blocks: usize) -> Ti
                 }
             }
 
-            // 2D DCT for all three planes in one magetypes f32x8 batch.
-            // 128 fmas per plane vs ~1920 scalar ops in the old
-            // separable-scalar version.
-            let mut coeffs_y = [[0.0f32; 8]; 8];
-            let mut coeffs_cb = [[0.0f32; 8]; 8];
-            let mut coeffs_cr = [[0.0f32; 8]; 8];
-            dct2d_8_three_planes(
-                &blk_y,
-                &blk_cb,
-                &blk_cr,
-                &mut coeffs_y,
-                &mut coeffs_cb,
-                &mut coeffs_cr,
-            );
-
-            blocks_sampled += 1;
-            // High/low AC energy on luma (existing high_freq_energy_ratio).
-            // Per-block: total AC for AQ map + low-AC for noise floor.
-            let mut block_ac: f64 = 0.0;
-            let mut block_low_y_ac: f64 = 0.0;
-            for (k, &zz) in RASTER_TO_ZIGZAG.iter().enumerate().skip(1) {
-                let u = k % 8;
-                let v = k / 8;
-                let e = (coeffs_y[v][u] * coeffs_y[v][u]) as f64;
-                block_ac += e;
-                if zz < 16 {
-                    low_energy += e;
-                    block_low_y_ac += e;
-                } else {
-                    high_energy += e;
-                }
-            }
-            block_acs.push(block_ac as f32);
-            block_low_y.push(block_low_y_ac as f32);
-
-            // Per-block gradient flag. Threshold 0.9 picks blocks
-            // where almost all the AC energy is in the lowest 15
-            // zigzag positions — those are smooth gradients / soft
-            // textures where larger-than-8×8 DCT transforms (JXL
-            // DCT16 / DCT32) pay off. Skip the test on near-flat
-            // blocks (block_ac < 16 ≈ ~1 unit of average AC) so a
-            // dead-flat region doesn't drag the fraction up.
-            if block_ac > 16.0 && block_low_y_ac >= 0.9 * block_ac {
-                gradient_blocks += 1;
-            }
-            // GradientFractionSmooth (#120): per-block low-AC ratio
-            // accumulated as a continuous signal. Mirrors the hard
-            // threshold's intent (high values = smooth-gradient blocks)
-            // without the binary jumps. Floor block_ac at 16 to match
-            // the hard version's "near-flat blocks don't contribute"
-            // semantics — a dead-flat block has zero AC and would
-            // produce NaN/garbage from `low_ac/block_ac`.
-            gradient_smooth_sum += (block_low_y_ac / block_ac.max(16.0)) as f32;
-
-            // Chroma low-AC for chroma noise floor. Reuses the
-            // already-computed coeffs_cb / coeffs_cr.
-            let mut low_cb: f64 = 0.0;
-            let mut low_cr: f64 = 0.0;
-            for (k, &zz) in RASTER_TO_ZIGZAG.iter().enumerate().skip(1) {
-                if zz < 16 {
-                    let u = k % 8;
-                    let v = k / 8;
-                    low_cb += (coeffs_cb[v][u] * coeffs_cb[v][u]) as f64;
-                    low_cr += (coeffs_cr[v][u] * coeffs_cr[v][u]) as f64;
-                }
-            }
-            block_low_cb.push(low_cb as f32);
-            block_low_cr.push(low_cr as f32);
-            // libwebp α per block (luma): /16 bin divisor.
-            alpha_y_sum += block_alpha(&coeffs_y, BIN_DIV_LUMA) as u64;
-            // libwebp α per block (chroma): /8 bin divisor (finer bins
-            // because chroma coefficient magnitudes are smaller; keeps
-            // the chroma α in the same dynamic range as luma α). Max
-            // across Cb/Cr per block to surface whichever channel
-            // carries more detail.
-            let a_cb = block_alpha(&coeffs_cb, BIN_DIV_CHROMA);
-            let a_cr = block_alpha(&coeffs_cr, BIN_DIV_CHROMA);
-            alpha_uv_sum += a_cb.max(a_cr) as u64;
-            // Patch-detection signature on luma DCT coefficients.
-            signatures.push(block_signature_dct(&coeffs_y));
-            {
-                // WHT and dHash signatures operate on raw 8×8 luma
-                // (pre-DCT). The DCT was already paid for by the
-                // energy / entropy / α features above; these are pure
-                // marginal cost.
-                signatures_fast.push(block_signature_dhash(&blk_y));
-                // quant-survival accumulators — d=2.0 (~q75) reference
-                // quantization. Y on the luma table, UV on the chroma
-                // table (max of Cb / Cr per block to capture whichever
-                // channel carries more detail).
-                let q_y = quant_survival(&coeffs_y, &JPEGLI_QUANT_Y_D2);
-                quant_y_sum += q_y as f64;
-                quant_y_blocks.push(q_y);
-                let q_cb = quant_survival(&coeffs_cb, &JPEGLI_QUANT_C_D2);
-                let q_cr = quant_survival(&coeffs_cr, &JPEGLI_QUANT_C_D2);
-                let q_uv = q_cb.max(q_cr);
-                quant_uv_sum += q_uv as f64;
-                quant_uv_blocks.push(q_uv);
-                // HVS info-weight: per-block 8×8 luma variance over
-                // the already-extracted `blk_y` array. `blk_y` is
-                // stored shifted by −128 (zero-mean centering for
-                // DCT input); variance is shift-invariant so the
-                // centering doesn't affect the result. Reference
-                // `σ²_e = 25.0` (5-luma noise floor) is fixed; the
-                // log2(1+.) compresses the variance range across
-                // flat (~25) and busy (~5000) blocks onto a useful
-                // 1-8 scale.
-                const SIGMA_E_SQ: f32 = 25.0;
-                let mut sum = 0.0f32;
-                let mut sq = 0.0f32;
-                for row in &blk_y {
-                    for &v in row {
-                        sum += v;
-                        sq += v * v;
-                    }
-                }
-                let n = 64.0f32;
-                let mean = sum / n;
-                let var = (sq / n - mean * mean).max(0.0);
-                let w = (1.0 + var / SIGMA_E_SQ).log2();
-                info_weight_blocks.push(w);
-
-                // Spectral slope β (Field 1987) per block. Bin AC
-                // coefficients by radial frequency `r = √(u² + v²)`,
-                // accumulate `log|F|` per bin over the coefficients
-                // whose magnitude clears a robust floor (so a single
-                // strong coefficient surrounded by numerical noise
-                // doesn't lift its entire bin's mean), then
-                // linear-regress `log|F(r)| = a − β · log r` over the
-                // populated bins.
-                //
-                // Bin edges land ~equal-count samples per bin on the
-                // 8×8 grid:
-                //   [1, 2): (1,0),(0,1) plus the closer corner of (1,1)
-                //   [2, 3): mid-low frequencies
-                //   [3, 4.5): mid frequencies
-                //   [4.5, 6): mid-high
-                //   [6, √98]: high frequencies
-                const N_BINS: usize = 5;
-                // Per-coefficient magnitude floor. DCT AC magnitudes
-                // for active content typically run ≫ 1 (luma in
-                // [-128, 127]); coefficients below 1.0 are essentially
-                // quantisation / floating-point noise and should not
-                // contribute to the per-bin mean. This is what
-                // separates "broad-spectrum signal" (1/f photo
-                // content) from "single-tone with floor noise"
-                // (where only one bin has substantive energy).
-                const COEF_FLOOR: f32 = 1.0;
-                // Accumulate the f64 **product** of magnitudes per bin, not the sum
-                // of logs: `Σ ln(mag) = ln(Π mag)`, so one `ln` per bin (5/block)
-                // replaces ~30 scalar `ln`s — measured ~2.2× faster than per-coef
-                // `f32::ln`, and more accurate (one f64 `ln` of an exact product).
-                // Overflow-safe in f64 for 8-bit DCT magnitudes (≤ 8192^63 ≪ f64 max).
-                let mut bin_log_prod = [1.0f64; N_BINS];
-                let mut bin_count = [0u32; N_BINS];
-                for (v_idx, row) in coeffs_y.iter().enumerate() {
-                    for (u_idx, &c) in row.iter().enumerate() {
-                        if u_idx == 0 && v_idx == 0 {
-                            continue; // skip DC
-                        }
-                        let mag = c.abs();
-                        if mag < COEF_FLOOR {
-                            continue;
-                        }
-                        // Bin by radius `r = √(u²+v²)`, but compare the **squared**
-                        // radius `rr` to the squared thresholds — `rr` is an exact
-                        // integer and 2²/3²/4.5²/6² are exact, so `r < t ⇔ rr < t²`
-                        // bit-for-bit, with no per-coefficient sqrt (4.5² = 20.25,
-                        // and integer `rr < 20.25 ⇔ rr < 21`).
-                        let rr = u_idx * u_idx + v_idx * v_idx;
-                        let bin = if rr < 4 {
-                            0
-                        } else if rr < 9 {
-                            1
-                        } else if rr < 21 {
-                            2
-                        } else if rr < 36 {
-                            3
-                        } else {
-                            4
-                        };
-                        bin_log_prod[bin] *= mag as f64;
-                        bin_count[bin] += 1;
-                    }
-                }
-                // Bin representative r is the geometric centre of the
-                // edge range used for binning. Last bin's centre is
-                // the mid-point of [6, √98] ≈ 7.95; rounding to
-                // 8.66 = √75 keeps the numbers tidy and within the
-                // bin range.
-                const BIN_R_CENTRE: [f32; N_BINS] = [1.5, 2.5, 3.75, 5.25, 7.95];
-                let mut sum_x = 0.0f64;
-                let mut sum_y = 0.0f64;
-                let mut sum_xx = 0.0f64;
-                let mut sum_xy = 0.0f64;
-                let mut n_bins = 0u32;
-                for b in 0..N_BINS {
-                    if bin_count[b] == 0 {
-                        continue;
-                    }
-                    // mean log|F| in the bin = ln(Πmag)/count = (Σ ln(mag))/count.
-                    let x = (BIN_R_CENTRE[b] as f64).ln();
-                    let y = bin_log_prod[b].ln() / (bin_count[b] as f64);
-                    sum_x += x;
-                    sum_y += y;
-                    sum_xx += x * x;
-                    sum_xy += x * y;
-                    n_bins += 1;
-                }
-                if n_bins >= 2 {
-                    let n = n_bins as f64;
-                    let denom = n * sum_xx - sum_x * sum_x;
-                    // Numerically robust guard: collinear bin centres
-                    // are impossible (BIN_R_CENTRE values are
-                    // distinct), but denom can underflow for n_bins=2
-                    // with extreme values. Guard against div-by-zero.
-                    if denom.abs() > 1.0e-12 {
-                        let slope = (n * sum_xy - sum_x * sum_y) / denom;
-                        // β = −slope (the model is log|F| = a − β·log r,
-                        // so negative slope ⇒ positive β).
-                        let beta = -slope;
-                        if beta.is_finite() {
-                            spectral_slope_sum += beta;
-                            spectral_slope_count += 1;
-                        }
-                    }
-                }
-            }
+            accum.push_block(&blk_y, &blk_cb, &blk_cr);
         }
     }
 
-    let high_freq_ratio = if low_energy < 1e-6 {
-        0.0
-    } else {
-        (high_energy / low_energy) as f32
-    };
-
-    let compressibility_y = if blocks_sampled > 0 {
-        (alpha_y_sum as f64 / blocks_sampled as f64) as f32
-    } else {
-        0.0
-    };
-    let compressibility_uv = if blocks_sampled > 0 {
-        (alpha_uv_sum as f64 / blocks_sampled as f64) as f32
-    } else {
-        0.0
-    };
-
-    // Patch fraction: count blocks whose 32-bit DCT signature appears
-    // at least twice in the sample. Sort-and-sweep over the small
-    // sampled set is O(N log N) — at N ≤ 256 this is ~10 µs, faster
-    // than a hash map.
-    fn collision_fraction(sigs: &mut [u32], n: u32) -> f32 {
-        if n <= 1 || sigs.len() <= 1 {
-            return 0.0;
-        }
-        sigs.sort_unstable();
-        let mut matched: u32 = 0;
-        let mut i = 0;
-        while i < sigs.len() {
-            let mut j = i + 1;
-            while j < sigs.len() && sigs[j] == sigs[i] {
-                j += 1;
-            }
-            let run = (j - i) as u32;
-            if run > 1 {
-                matched += run;
-            }
-            i = j;
-        }
-        matched as f32 / n as f32
-    }
-    let patch_fraction = collision_fraction(&mut signatures, blocks_sampled);
-    let patch_fraction_fast = collision_fraction(&mut signatures_fast, blocks_sampled);
-    let quant_survival_y = if blocks_sampled > 0 {
-        (quant_y_sum / blocks_sampled as f64) as f32
-    } else {
-        0.0
-    };
-    let quant_survival_uv = if blocks_sampled > 0 {
-        (quant_uv_sum / blocks_sampled as f64) as f32
-    } else {
-        0.0
-    };
-
-    // Per-block quant-survival percentiles. Sort once per channel,
-    // read at p10/p25/p50/p75. p10 = "worst-block survival" — directly
-    // proxies trellis ROI; high-survival p75 ⇒ uniformly compressible.
-    let quant_survival_y_p1: f32;
-    let quant_survival_y_p5: f32;
-    let quant_survival_y_p10: f32;
-    let quant_survival_y_p25: f32;
-    let quant_survival_y_p50: f32;
-    let quant_survival_y_p75: f32;
-    let quant_survival_uv_p10: f32;
-    let quant_survival_uv_p25: f32;
-    let quant_survival_uv_p50: f32;
-    let quant_survival_uv_p75: f32;
-    {
-        let sort_f32 = |arr: &mut [f32]| {
-            arr.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
-        };
-        let qs_at = |arr: &[f32], q: f32| -> f32 {
-            if arr.is_empty() {
-                return 0.0;
-            }
-            let idx = ((arr.len() as f32 * q) as usize).min(arr.len() - 1);
-            arr[idx]
-        };
-        sort_f32(&mut quant_y_blocks);
-        sort_f32(&mut quant_uv_blocks);
-        // Per-feature minimum-sample-count floor (#49). At < 100
-        // blocks the per-block survival distribution is too sparse
-        // for stable p1/p5/p10/p25/p50/p75 reads.
-        let qs_floor_ok = blocks_sampled >= MIN_BLOCKS_FOR_PERCENTILE;
-        let qs_or_nan =
-            |arr: &[f32], q: f32| -> f32 { if qs_floor_ok { qs_at(arr, q) } else { f32::NAN } };
-        quant_survival_y_p1 = qs_or_nan(&quant_y_blocks, 0.01);
-        quant_survival_y_p5 = qs_or_nan(&quant_y_blocks, 0.05);
-        quant_survival_y_p10 = qs_or_nan(&quant_y_blocks, 0.10);
-        quant_survival_y_p25 = qs_or_nan(&quant_y_blocks, 0.25);
-        quant_survival_y_p50 = qs_or_nan(&quant_y_blocks, 0.50);
-        quant_survival_y_p75 = qs_or_nan(&quant_y_blocks, 0.75);
-        quant_survival_uv_p10 = qs_or_nan(&quant_uv_blocks, 0.10);
-        quant_survival_uv_p25 = qs_or_nan(&quant_uv_blocks, 0.25);
-        quant_survival_uv_p50 = qs_or_nan(&quant_uv_blocks, 0.50);
-        quant_survival_uv_p75 = qs_or_nan(&quant_uv_blocks, 0.75);
-    }
-
-    // Batched log10(1 + ac) over `block_acs` via magetypes `ln_lowp`,
-    // dispatched to v4 / v3 / NEON / WASM128 / scalar. Replaces the
-    // per-block scalar `f64::ln()` (was ~50 cycles each × N blocks)
-    // with one `ln_lowp` call per 8 blocks at low precision (well
-    // above the noise floor for an aq_map_std on the 0–7 log scale).
-    let (aq_log_sum, aq_log_sq_sum) = log10_sum_and_sq_sum_dispatch(&block_acs);
-    let (aq_map_mean, aq_map_std) = if blocks_sampled > 0 {
-        let n = blocks_sampled as f64;
-        let mean = aq_log_sum / n;
-        let var = (aq_log_sq_sum / n - mean * mean).max(0.0);
-        (mean as f32, var.sqrt() as f32)
-    } else {
-        (0.0, 0.0)
-    };
-    // AqMap percentiles — sort `block_acs` once and read at p50/75/90/95/99
-    // in log10 space (matches `aq_map_mean`'s scale). The sort is amortized
-    // by the per-block work that produced the buffer.
-    let mut aq_sorted = block_acs.clone();
-    aq_sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
-    let log10_at = |arr: &[f32], q: f32| -> f32 {
-        if arr.is_empty() {
-            return 0.0;
-        }
-        let idx = ((arr.len() as f32 * q) as usize).min(arr.len() - 1);
-        let v = arr[idx];
-        if v <= 0.0 {
-            0.0
-        } else {
-            // log10(1 + v) matches the convention used for aq_map_mean
-            // (`log10_sum_and_sq_sum_dispatch` operates on
-            // `log10(1 + block_ac)`).
-            (1.0 + v as f64).log10() as f32
-        }
-    };
-    // Per-feature minimum-sample-count floor (#49). Below the floor
-    // the percentile reads return statistically meaningless values
-    // (e.g. p99 of 4 samples is the second-largest of 4); emitting
-    // `f32::NAN` short-circuits to OOD fallback in the codec rather
-    // than letting the picker train against noise.
-    let aq_floor_ok = blocks_sampled >= MIN_BLOCKS_FOR_PERCENTILE;
-    let aq_or_nan = |q: f32| -> f32 {
-        if aq_floor_ok {
-            log10_at(&aq_sorted, q)
-        } else {
-            f32::NAN
-        }
-    };
-    let aq_map_p1 = aq_or_nan(0.01);
-    let aq_map_p5 = aq_or_nan(0.05);
-    let aq_map_p10 = aq_or_nan(0.10);
-    let aq_map_p50 = aq_or_nan(0.50);
-    let aq_map_p75 = aq_or_nan(0.75);
-    let aq_map_p90 = aq_or_nan(0.90);
-    let aq_map_p95 = aq_or_nan(0.95);
-    let aq_map_p99 = aq_or_nan(0.99);
-
-    // Noise-floor estimate via 10th-percentile per-block low-AC-energy.
-    // Flat blocks' low-AC is residual noise; the 10th percentile
-    // selects the flattest 10 % across the image. Convert from
-    // sum-of-squared-coefficients to a per-coefficient σ via
-    // sqrt(low_ac / 15) (15 low-zigzag coefficients per block, since
-    // index 0 = DC). Normalize by 32 to land on `[0, 1]`-ish — scale
-    // chosen so a "noisy JPEG" reads ~0.5 and pristine reads <0.1.
-    // `quantile_idx`: for an `n`-element sorted array, the linearly
-    // interpolated index for fraction `q` ∈ [0, 1]. We round down
-    // (truncating) for cheap selection — at our sample sizes
-    // (≥ 256 blocks the picker cares about) the difference vs proper
-    // linear interp is below the noise floor.
-    let quantile_at = |arr: &[f32], q: f32| -> f32 {
-        if arr.is_empty() {
-            return 0.0;
-        }
-        let idx = ((arr.len() as f32 * q) as usize).min(arr.len() - 1);
-        arr[idx]
-    };
-    let sort_in_place = |arr: &mut [f32]| {
-        arr.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
-    };
-    sort_in_place(&mut block_low_y);
-    sort_in_place(&mut block_low_cb);
-    sort_in_place(&mut block_low_cr);
-    let nf_scale = |raw: f32| -> f32 { ((raw / 15.0).sqrt() / 32.0).clamp(0.0, 1.0) };
-    // `noise_floor_y` and `noise_floor_uv` ARE percentile reads (p10),
-    // but they're the original 0.1.0-stable features the picker calls
-    // by name; gating them on `MIN_BLOCKS_FOR_PERCENTILE` would change
-    // shipped behavior. Leave the means-side reads ungated; only the
-    // p25/p50/p75/p90 variants added in #42 take the floor (#49).
-    let noise_floor_y = nf_scale(quantile_at(&block_low_y, 0.10));
-    let nf_floor_ok = blocks_sampled >= MIN_BLOCKS_FOR_PERCENTILE;
-    let nf_or_nan = |raw: f32| -> f32 { if nf_floor_ok { nf_scale(raw) } else { f32::NAN } };
-    let noise_floor_y_p1 = nf_or_nan(quantile_at(&block_low_y, 0.01));
-    let noise_floor_y_p5 = nf_or_nan(quantile_at(&block_low_y, 0.05));
-    let noise_floor_y_p10 = nf_or_nan(quantile_at(&block_low_y, 0.10));
-    let noise_floor_y_p25 = nf_or_nan(quantile_at(&block_low_y, 0.25));
-    let noise_floor_y_p50 = nf_or_nan(quantile_at(&block_low_y, 0.50));
-    let noise_floor_y_p75 = nf_or_nan(quantile_at(&block_low_y, 0.75));
-    let noise_floor_y_p90 = nf_or_nan(quantile_at(&block_low_y, 0.90));
-    let nf_uv = |q: f32| -> f32 {
-        let cb = nf_scale(quantile_at(&block_low_cb, q));
-        let cr = nf_scale(quantile_at(&block_low_cr, q));
-        cb.max(cr)
-    };
-    let nf_uv_or_nan = |q: f32| -> f32 { if nf_floor_ok { nf_uv(q) } else { f32::NAN } };
-    let noise_floor_uv = nf_uv(0.10);
-    let noise_floor_uv_p25 = nf_uv_or_nan(0.25);
-    let noise_floor_uv_p50 = nf_uv_or_nan(0.50);
-    let noise_floor_uv_p75 = nf_uv_or_nan(0.75);
-    let noise_floor_uv_p90 = nf_uv_or_nan(0.90);
-
-    let gradient_fraction = if blocks_sampled > 0 {
-        gradient_blocks as f32 / blocks_sampled as f32
-    } else {
-        0.0
-    };
-    // GradientFractionSmooth (#120): mean ratio over sampled blocks.
-    // Div-by-zero check: blocks_sampled > 0 gate matches the hard
-    // version above; per-block denominator was floored at 16 inside
-    // the inner loop.
-    let gradient_fraction_smooth = if blocks_sampled > 0 {
-        gradient_smooth_sum / blocks_sampled as f32
-    } else {
-        0.0
-    };
-
-    // HVS info-weight reductions: mean + p90 over per-block weights.
-    // The p90 takes the same `MIN_BLOCKS_FOR_PERCENTILE` floor (#49)
-    // as the other Tier-3 percentile features — small block counts
-    // make the high-tail read meaningless.
-    let (info_weight_mean, info_weight_p90) = {
-        if info_weight_blocks.is_empty() {
-            (0.0f32, 0.0f32)
-        } else {
-            let n = info_weight_blocks.len() as f32;
-            let sum: f32 = info_weight_blocks.iter().sum();
-            let mean = sum / n;
-            let p90 = if blocks_sampled >= MIN_BLOCKS_FOR_PERCENTILE {
-                let mut sorted = info_weight_blocks.clone();
-                sorted.sort_unstable_by(|a, b| {
-                    a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal)
-                });
-                let idx = ((sorted.len() as f32 * 0.90) as usize).min(sorted.len() - 1);
-                sorted[idx]
-            } else {
-                f32::NAN
-            };
-            (mean, p90)
-        }
-    };
-
-    // Spectral-slope mean β across populated blocks. Sentinel
-    // `f32::NAN` when no block produced a fit (flat content / tiny
-    // image / sub-block degenerate); `set` drops NaN from the result
-    // map so downstream callers see "absent" rather than a poisoned 0.
-    let spectral_slope_y = if spectral_slope_count > 0 {
-        (spectral_slope_sum / spectral_slope_count as f64) as f32
-    } else {
-        f32::NAN
-    };
-
-    Tier3DctStats {
-        high_freq_ratio,
-        compressibility_y,
-        compressibility_uv,
-        patch_fraction,
-        aq_map_mean,
-        aq_map_std,
-        aq_map_p1,
-        aq_map_p5,
-        aq_map_p10,
-        aq_map_p50,
-        aq_map_p75,
-        aq_map_p90,
-        aq_map_p95,
-        aq_map_p99,
-        noise_floor_y,
-        noise_floor_uv,
-        noise_floor_y_p1,
-        noise_floor_y_p5,
-        noise_floor_y_p10,
-        noise_floor_y_p25,
-        noise_floor_y_p50,
-        noise_floor_y_p75,
-        noise_floor_y_p90,
-        noise_floor_uv_p25,
-        noise_floor_uv_p50,
-        noise_floor_uv_p75,
-        noise_floor_uv_p90,
-        gradient_fraction,
-        gradient_fraction_smooth,
-        patch_fraction_fast,
-        quant_survival_y,
-        quant_survival_uv,
-        quant_survival_y_p1,
-        quant_survival_y_p5,
-        quant_survival_y_p10,
-        quant_survival_y_p25,
-        quant_survival_y_p50,
-        quant_survival_y_p75,
-        quant_survival_uv_p10,
-        quant_survival_uv_p25,
-        quant_survival_uv_p50,
-        quant_survival_uv_p75,
-        info_weight_mean,
-        info_weight_p90,
-        spectral_slope_y,
-    }
+    accum.finalize()
 }
 
 /// Runtime-dispatched f32x8 2D DCT for the three YCbCr planes of one
@@ -1709,6 +1506,7 @@ fn dct2d_8_three_planes(
 /// op-count reduction. With three planes batched we saturate the FMA
 /// units across each block's worth of work before the per-block scalar
 /// (alpha / signature / energy split) takes over.
+#[inline(never)]
 #[magetypes(define(f32x8), v4, v3, neon, wasm128, scalar)]
 fn dct2d_8_three_planes_simd(
     token: Token,
@@ -1733,64 +1531,51 @@ fn dct2d_8_three_planes_simd(
         f32x8::load_t(token, &DCT_COEF_T[7]),
     ];
 
-    // The body is identical across the three planes; macro keeps the
-    // f32x8 type scope inside the magetypes-generated copy without
-    // splitting into a helper (helpers don't share f32x8 across the
-    // per-backend functions the macro emits).
-    macro_rules! dct2d_one_plane {
-        ($blk:ident, $out:ident) => {{
-            // Row pass: Y_row[v] (lane k = Y[v][k]) =
-            // Σ_n splat(X[v][n]) * d_col[n]. 8 fmas per row.
-            let mut y_row: [f32x8; 8] = [
-                f32x8::zero_t(token),
-                f32x8::zero_t(token),
-                f32x8::zero_t(token),
-                f32x8::zero_t(token),
-                f32x8::zero_t(token),
-                f32x8::zero_t(token),
-                f32x8::zero_t(token),
-                f32x8::zero_t(token),
-            ];
-            let mut v = 0;
-            while v < 8 {
-                let r = &$blk[v];
-                let mut acc = d_col[0] * f32x8::splat_t(token, r[0]);
-                acc = d_col[1].tier_mul_add(f32x8::splat_t(token, r[1]), acc);
-                acc = d_col[2].tier_mul_add(f32x8::splat_t(token, r[2]), acc);
-                acc = d_col[3].tier_mul_add(f32x8::splat_t(token, r[3]), acc);
-                acc = d_col[4].tier_mul_add(f32x8::splat_t(token, r[4]), acc);
-                acc = d_col[5].tier_mul_add(f32x8::splat_t(token, r[5]), acc);
-                acc = d_col[6].tier_mul_add(f32x8::splat_t(token, r[6]), acc);
-                acc = d_col[7].tier_mul_add(f32x8::splat_t(token, r[7]), acc);
-                y_row[v] = acc;
-                v += 1;
-            }
+    for (blk, out) in [(blk_y, coeffs_y), (blk_cb, coeffs_cb), (blk_cr, coeffs_cr)] {
+        // Row pass: Y_row[v] (lane k = Y[v][k]) =
+        // Σ_n splat(X[v][n]) * d_col[n]. 8 fmas per row.
+        let mut y_row: [f32x8; 8] = [
+            f32x8::zero_t(token),
+            f32x8::zero_t(token),
+            f32x8::zero_t(token),
+            f32x8::zero_t(token),
+            f32x8::zero_t(token),
+            f32x8::zero_t(token),
+            f32x8::zero_t(token),
+            f32x8::zero_t(token),
+        ];
+        let mut v = 0;
+        while v < 8 {
+            let r = &blk[v];
+            let mut acc = d_col[0] * f32x8::splat_t(token, r[0]);
+            acc = d_col[1].tier_mul_add(f32x8::splat_t(token, r[1]), acc);
+            acc = d_col[2].tier_mul_add(f32x8::splat_t(token, r[2]), acc);
+            acc = d_col[3].tier_mul_add(f32x8::splat_t(token, r[3]), acc);
+            acc = d_col[4].tier_mul_add(f32x8::splat_t(token, r[4]), acc);
+            acc = d_col[5].tier_mul_add(f32x8::splat_t(token, r[5]), acc);
+            acc = d_col[6].tier_mul_add(f32x8::splat_t(token, r[6]), acc);
+            acc = d_col[7].tier_mul_add(f32x8::splat_t(token, r[7]), acc);
+            y_row[v] = acc;
+            v += 1;
+        }
 
-            // Column pass: Z_row[v] (lane k = Z[v][k]) =
-            // Σ_w D[v][w] * Y_row[w] (lane k). Each lane k runs an
-            // independent 1D DCT down the column — no transpose, no
-            // horizontal reduction. Store straight into the caller's
-            // [f32; 8] rows.
-            let mut v = 0;
-            while v < 8 {
-                let d_row = &DCT_COEF[v];
-                let mut acc = y_row[0] * f32x8::splat_t(token, d_row[0]);
-                acc = y_row[1].tier_mul_add(f32x8::splat_t(token, d_row[1]), acc);
-                acc = y_row[2].tier_mul_add(f32x8::splat_t(token, d_row[2]), acc);
-                acc = y_row[3].tier_mul_add(f32x8::splat_t(token, d_row[3]), acc);
-                acc = y_row[4].tier_mul_add(f32x8::splat_t(token, d_row[4]), acc);
-                acc = y_row[5].tier_mul_add(f32x8::splat_t(token, d_row[5]), acc);
-                acc = y_row[6].tier_mul_add(f32x8::splat_t(token, d_row[6]), acc);
-                acc = y_row[7].tier_mul_add(f32x8::splat_t(token, d_row[7]), acc);
-                acc.store(&mut $out[v]);
-                v += 1;
-            }
-        }};
+        // Column pass: Z_row[v] (lane k = Z[v][k]) =
+        // Σ_w D[v][w] * Y_row[w] (lane k).
+        let mut v = 0;
+        while v < 8 {
+            let d_row = &DCT_COEF[v];
+            let mut acc = y_row[0] * f32x8::splat_t(token, d_row[0]);
+            acc = y_row[1].tier_mul_add(f32x8::splat_t(token, d_row[1]), acc);
+            acc = y_row[2].tier_mul_add(f32x8::splat_t(token, d_row[2]), acc);
+            acc = y_row[3].tier_mul_add(f32x8::splat_t(token, d_row[3]), acc);
+            acc = y_row[4].tier_mul_add(f32x8::splat_t(token, d_row[4]), acc);
+            acc = y_row[5].tier_mul_add(f32x8::splat_t(token, d_row[5]), acc);
+            acc = y_row[6].tier_mul_add(f32x8::splat_t(token, d_row[6]), acc);
+            acc = y_row[7].tier_mul_add(f32x8::splat_t(token, d_row[7]), acc);
+            acc.store(&mut out[v]);
+            v += 1;
+        }
     }
-
-    dct2d_one_plane!(blk_y, coeffs_y);
-    dct2d_one_plane!(blk_cb, coeffs_cb);
-    dct2d_one_plane!(blk_cr, coeffs_cr);
 }
 
 /// Populate derived likelihood scores from leaf features computed by
@@ -1872,6 +1657,7 @@ fn log10_sum_and_sq_sum_dispatch(block_acs: &[f32]) -> (f64, f64) {
 /// from per-block scalar `f64::ln() / LN_10` (~50 cycles each) to
 /// `log10_lowp` over an 8-wide vector removes a per-block transcendental
 /// call from the hot Tier 3 DCT loop.
+#[inline(never)]
 #[magetypes(define(f32x8), v4, v3, neon, wasm128, scalar)]
 fn log10_sum_and_sq_sum_simd(token: Token, block_acs: &[f32]) -> (f64, f64) {
     let one_v = f32x8::splat_t(token, 1.0);
